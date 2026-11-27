@@ -40,6 +40,7 @@ namespace LumiaRecPro.Services
                     "  <actions>" +
                     "    <action content=\"Остановить запись\" arguments=\"action=stop_recording\" activationType=\"foreground\" />" +
                     "  </actions>" +
+                    "  <audio silent=\"true\" />" +
                     "</toast>",
                     safeSummary);
 

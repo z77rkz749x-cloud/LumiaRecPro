@@ -481,6 +481,13 @@ namespace LumiaRecPro.Services
             var durations = new double[count];
             double speed = settings.SpeedMultiplier > 0.01 ? settings.SpeedMultiplier : 1.0;
 
+            if (count == 1)
+            {
+                double singleMs = Math.Max(1000.0, recordedDuration.TotalMilliseconds / speed);
+                durations[0] = ClampDouble(singleMs, 500.0, 10000.0);
+                return durations;
+            }
+
             if (settings.TimingMode == TimingMode.FixedFps)
             {
                 double fixedMs = (1000.0 / Math.Max(1, settings.TargetFps)) / speed;

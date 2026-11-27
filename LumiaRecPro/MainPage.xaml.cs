@@ -33,6 +33,7 @@ namespace LumiaRecPro
         private bool _isDiagnosticsRunning;
         private bool _isTrimming;
         private bool _isPulseActive;
+        private bool _isCmdReady;
 
         public MainPage()
         {
@@ -66,6 +67,8 @@ namespace LumiaRecPro
         {
             base.OnNavigatedTo(e);
 
+            Window.Current.Activated += CurrentWindow_Activated;
+
 #if HAS_WINDOWS_MOBILE
             if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
             {
@@ -92,12 +95,32 @@ namespace LumiaRecPro
         {
             base.OnNavigatedFrom(e);
 
+            Window.Current.Activated -= CurrentWindow_Activated;
+
 #if HAS_WINDOWS_MOBILE
             if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
             {
                 Windows.Phone.UI.Input.HardwareButtons.BackPressed -= HardwareButtons_BackPressed;
             }
 #endif
+        }
+
+        private void CurrentWindow_Activated(object sender, WindowActivatedEventArgs e)
+        {
+            if (e.WindowActivationState == CoreWindowActivationState.Deactivated)
+            {
+                return;
+            }
+
+            if (!_isCmdReady)
+            {
+                var unused = RunDiagnosticsAsync(true);
+            }
+
+            if (_session.State == RecorderState.Recording)
+            {
+                _session.ForceTelemetryRefresh();
+            }
         }
 
 #if HAS_WINDOWS_MOBILE
@@ -955,6 +978,21 @@ namespace LumiaRecPro
                     _settings.TelnetPort,
                     _settings.ScreenCapturePath);
 
+                if (res.ResolvedPort > 0 && res.ResolvedPort != _settings.TelnetPort)
+                {
+                    _settings.TelnetPort = res.ResolvedPort;
+                    _settings.Save();
+                    SyncAllControlsFromSettings();
+                }
+
+                if (!string.IsNullOrEmpty(res.ResolvedScreenCapturePath) &&
+                    !string.Equals(res.ResolvedScreenCapturePath, _settings.ScreenCapturePath, StringComparison.OrdinalIgnoreCase))
+                {
+                    _settings.ScreenCapturePath = res.ResolvedScreenCapturePath;
+                    _settings.Save();
+                    SyncAllControlsFromSettings();
+                }
+
                 LoopbackCommandBox.Text = res.LoopbackCommand;
 
                 DiagTelnetText.Text = res.TelnetConnected ? "Подключено" : "Нет ответа";
@@ -970,8 +1008,10 @@ namespace LumiaRecPro
                         : Color.FromArgb(255, 229, 57, 53));
 
                 DiagDetailsText.Text = res.Details;
+                _isCmdReady = res.TelnetConnected && res.ScreenCaptureFound;
+                CmdSetupBanner.Visibility = res.TelnetConnected ? Visibility.Collapsed : Visibility.Visible;
 
-                if (res.TelnetConnected && res.ScreenCaptureFound)
+                if (_isCmdReady)
                 {
                     HeaderStatusText.Text = "CMD готов";
                     HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
@@ -997,6 +1037,32 @@ namespace LumiaRecPro
         {
             CopyTextToClipboard(LoopbackCommandBox.Text);
             DiagDetailsText.Text = "Команда CheckNetIsolation скопирована в буфер обмена. Выполни её в терминале CMD Injector!";
+        }
+
+        private async void OneTapSetupButton_Click(object sender, RoutedEventArgs e)
+        {
+            string cmd = string.IsNullOrWhiteSpace(LoopbackCommandBox.Text)
+                ? _session.Telnet.GetLoopbackExemptionCommand()
+                : LoopbackCommandBox.Text;
+            CopyTextToClipboard(cmd);
+            DiagDetailsText.Text = "Команда скопирована! Вставь её в CMD Injector -> Terminal.";
+
+            bool launched = false;
+            try
+            {
+                launched = await Windows.System.Launcher.LaunchUriAsync(new Uri("cmdinjector:"));
+            }
+            catch
+            {
+                launched = false;
+            }
+
+            if (!launched)
+            {
+                await ShowAlertAsync(
+                    "Команда скопирована",
+                    "Команда CheckNetIsolation скопирована в буфер обмена.\nОткрой CMD Injector -> Terminal, вставь её и нажми Enter. После возврата в LumiaRec Pro подключение обновится автоматически.");
+            }
         }
 
         private async void SaveEndpointButton_Click(object sender, RoutedEventArgs e)

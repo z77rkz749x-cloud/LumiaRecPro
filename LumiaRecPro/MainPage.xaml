@@ -120,6 +120,33 @@
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12,8,12,20">
 
+                        <!-- 1-Tap Loopback / CMD Setup Banner -->
+                        <Border x:Name="CmdSetupBanner"
+                                Visibility="Collapsed"
+                                Background="#1E170B"
+                                BorderBrush="#A67418"
+                                BorderThickness="1"
+                                CornerRadius="10"
+                                Padding="12"
+                                Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="ТРЕБУЕТСЯ РАЗРЕШЕНИЕ CMD INJECTOR"
+                                           FontSize="10"
+                                           FontWeight="Bold"
+                                           Foreground="{StaticResource AccentAmberBrush}"
+                                           Margin="0,0,0,4" />
+                                <TextBlock Text="Для записи экрана нажми кнопку ниже — команда Loopback скопируется сама и откроется CMD Injector (вставь её во вкладке Terminal один раз)."
+                                           FontSize="12"
+                                           Foreground="#FFE3A8"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,8" />
+                                <Button Content="Скопировать команду и открыть CMD Injector"
+                                        Click="OneTapSetupButton_Click"
+                                        Style="{StaticResource StudioPrimaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
                         <!-- Active Profile Telemetry Banner -->
                         <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
                             <Grid>
