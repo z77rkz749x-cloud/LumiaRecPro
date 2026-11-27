@@ -1,0 +1,293 @@
+name: Build LumiaRec Pro (W10M ARM32)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+    inputs:
+      build_debug_arm:
+        description: "Также собрать Debug|ARM (CoreCLR, без .NET Native)"
+        required: false
+        type: boolean
+        default: false
+      build_x64:
+        description: "Также собрать Release|x64 (для теста на ПК)"
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  build-arm32-release:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify 10240 XAML, C# 7.3, manifest, and assets
+        shell: pwsh
+        run: python scripts/verify-uwp-project.py
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Detect installed Windows 10 UWP SDK version
+        shell: pwsh
+        run: |
+          $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
+          $mobRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Extension SDKs\WindowsMobile"
+          $uapDirs = Get-ChildItem $uapRoot -Directory | Sort-Object Name -Descending
+          $chosen = ($uapDirs | Where-Object { $_.Name -eq "10.0.19041.0" } | Select-Object -First 1).Name
+          if (-not $chosen) {
+            foreach ($dir in $uapDirs) {
+              if (Test-Path (Join-Path $mobRoot $dir.Name)) {
+                $chosen = $dir.Name
+                break
+              }
+            }
+          }
+          if (-not $chosen) {
+            $chosen = $uapDirs[0].Name
+          }
+          Write-Host "Selected UWP_SDK_VER=$chosen"
+          "UWP_SDK_VER=$chosen" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Restore UWP NuGet packages (ARM Release)
+        shell: cmd
+        run: >
+          msbuild LumiaRecPro\LumiaRecPro.csproj
+          /t:Restore
+          /p:Configuration=Release
+          /p:Platform=ARM
+          /p:TargetPlatformVersion=%UWP_SDK_VER%
+          /verbosity:minimal
+
+      - name: Build UWP ARM32 Release Appx
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $PWD "AppPackages\LumiaRecPro\"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          msbuild LumiaRecPro\LumiaRecPro.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=ARM `
+            /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
+            /p:AppxBundle=Never `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxPackageSigningEnabled=false `
+            /p:AppxPackageDir="$outDir" `
+            /m `
+            /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package, Sign, and Bundle ARM32 .appx + Dependencies
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.APPX_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.APPX_SIGN_PFX_PASSWORD }}
+        run: |
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $pkg = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
+            Where-Object { $_.FullName -notmatch '[\\/]Dependencies[\\/]' } |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+          if (-not $pkg) {
+            Write-Error "No main ARM32 .appx package produced!"
+            exit 1
+          }
+
+          $artDir = Join-Path $PWD "artifact"
+          $depsOut = Join-Path $artDir "Dependencies\ARM"
+          New-Item -ItemType Directory -Force -Path $artDir, $depsOut | Out-Null
+
+          $dest = Join-Path $artDir "LumiaRecPro_1.0.0.0_ARM32_signed.appx"
+          Copy-Item $pkg.FullName $dest -Force
+
+          $depFiles = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
+            Where-Object { $_.FullName -match '[\\/]Dependencies[\\/]' }
+          foreach ($d in $depFiles) {
+            Copy-Item $d.FullName (Join-Path $depsOut $d.Name) -Force
+            Write-Host "Collected dependency: $($d.Name)"
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $cerPath = Join-Path $artDir "LumiaRecPro.cer"
+          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$($env:UWP_SDK_VER)\x64\signtool.exe"
+          if (-not (Test-Path $signtool)) {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool -or -not (Test-Path $signtool)) {
+            Write-Error "signtool.exe not found under Windows Kits\10\bin"
+            exit 1
+          }
+          Write-Host "Using signtool: $signtool"
+
+          try {
+            $passToUse = $env:PFX_PASS
+            if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+              Write-Host "Using repository signing secret certificate."
+              [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:PFX_B64.Trim()))
+              $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $passToUse)
+              [System.IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+              $cert.Dispose()
+            }
+            else {
+              Write-Host "Generating self-signed certificate (CN=LumiaRecPro)."
+              $passToUse = [System.Guid]::NewGuid().ToString("N")
+              $secPass = ConvertTo-SecureString -String $passToUse -Force -AsPlainText
+              $created = New-SelfSignedCertificate `
+                -Type Custom `
+                -Subject "CN=LumiaRecPro" `
+                -KeyUsage DigitalSignature `
+                -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+                -KeyAlgorithm RSA `
+                -KeyLength 2048 `
+                -HashAlgorithm SHA256 `
+                -NotAfter (Get-Date).AddYears(10) `
+                -CertStoreLocation "Cert:\CurrentUser\My"
+              Export-PfxCertificate -Cert $created -FilePath $pfxPath -Password $secPass | Out-Null
+              Export-Certificate -Cert $created -FilePath $cerPath | Out-Null
+              Remove-Item -Path $created.PSPath -Force -ErrorAction SilentlyContinue
+            }
+
+            & $signtool sign /fd SHA256 /f $pfxPath /p $passToUse $dest
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "signtool exited with code $LASTEXITCODE"
+              exit $LASTEXITCODE
+            }
+          }
+          finally {
+            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          }
+
+          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.0.0_ARM32_Full.zip"
+          $bundleStage = Join-Path $env:RUNNER_TEMP "LumiaRecPro_Full"
+          New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
+          Copy-Item $dest, $cerPath $bundleStage -Force
+          if ((Get-ChildItem $depsOut -Filter "*.appx").Count -gt 0) {
+            Copy-Item (Join-Path $artDir "Dependencies") (Join-Path $bundleStage "Dependencies") -Recurse -Force
+          }
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundleStage, $fullBundleZip)
+
+      - name: Verify signature, compiled XBF, and 10240 AppxManifest inside .appx
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $dest = Join-Path "artifact" "LumiaRecPro_1.0.0.0_ARM32_signed.appx"
+          if (-not (Test-Path $dest)) {
+            Write-Error "Signed package missing: $dest"
+            exit 1
+          }
+
+          $sig = Get-AuthenticodeSignature $dest
+          if (-not $sig.SignerCertificate) {
+            Write-Error "SignerCertificate is null!"
+            exit 1
+          }
+          Write-Host "Authenticode Status: $($sig.Status)"
+          Write-Host "Signer Subject: $($sig.SignerCertificate.Subject)"
+          Write-Host "Signer Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          if ($sig.SignerCertificate.Subject -ne "CN=LumiaRecPro") {
+            Write-Error "Unexpected signer subject: $($sig.SignerCertificate.Subject)"
+            exit 1
+          }
+          if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch") {
+            Write-Error "Invalid Authenticode signature status: $($sig.Status)"
+            exit 1
+          }
+
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($dest)
+          try {
+            $entries = $zip.Entries
+            $p7x = $entries | Where-Object { $_.FullName -eq "AppxSignature.p7x" } | Select-Object -First 1
+            if (-not $p7x -or $p7x.Length -le 500) {
+              Write-Error "AppxSignature.p7x missing or too small inside .appx!"
+              exit 1
+            }
+
+            $xbfs = $entries | Where-Object { $_.FullName -like "*.xbf" }
+            Write-Host "Package size: $((Get-Item $dest).Length) bytes"
+            Write-Host "Compiled XBF count: $($xbfs.Count)"
+            $xbfs | ForEach-Object { Write-Host "  XBF: $($_.FullName)" }
+            if ($xbfs.Count -lt 2) {
+              Write-Error "Expected at least 2 compiled .xbf files (App.xbf, MainPage.xbf)!"
+              exit 1
+            }
+
+            $manifestEntry = $entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+            if (-not $manifestEntry) {
+              Write-Error "Missing AppxManifest.xml inside .appx!"
+              exit 1
+            }
+            $reader = New-Object System.IO.StreamReader($manifestEntry.Open())
+            $manifestXml = $reader.ReadToEnd()
+            $reader.Close()
+            Write-Host $manifestXml
+            if ($manifestXml -notmatch 'MinVersion="10\.0\.10240\.0"') {
+              Write-Error "Built AppxManifest.xml did NOT preserve MinVersion=10.0.10240.0!"
+              exit 1
+            }
+            if ($manifestXml -notmatch 'ProcessorArchitecture="arm"') {
+              Write-Error "Built AppxManifest.xml does NOT target ARM!"
+              exit 1
+            }
+          }
+          finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload signed ARM32 .appx, certificate, and dependencies
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumiaRecPro-ARM32-Release
+          path: artifact/
+          if-no-files-found: error
+
+  build-arm32-debug:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_debug_arm }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build Debug ARM32
+        shell: pwsh
+        run: |
+          $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
+          $sdk = (Get-ChildItem $uapRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Restore /p:Configuration=Debug /p:Platform=ARM /p:TargetPlatformVersion=$sdk /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $outDir = Join-Path $PWD "AppPackages\DebugARM\"
+          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Build /p:Configuration=Debug /p:Platform=ARM /p:TargetPlatformVersion=$sdk /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=false /p:AppxPackageDir="$outDir" /m /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumiaRecPro-ARM32-Debug
+          path: AppPackages/DebugARM/
+
+  build-x64-release:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_x64 }}
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - name: Build Release x64
+        shell: pwsh
+        run: |
+          $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
+          $sdk = (Get-ChildItem $uapRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
+          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Restore /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$sdk /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $outDir = Join-Path $PWD "AppPackages\ReleaseX64\"
+          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$sdk /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=false /p:AppxPackageDir="$outDir" /m /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LumiaRecPro-x64-Release
+          path: AppPackages/ReleaseX64/

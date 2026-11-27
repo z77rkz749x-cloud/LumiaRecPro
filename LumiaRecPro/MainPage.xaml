@@ -1,0 +1,893 @@
+<Page
+    x:Class="LumiaRecPro.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Background="{StaticResource BgCanvasBrush}">
+
+    <Page.Resources>
+        <Storyboard x:Name="RecordingPulseStoryboard" RepeatBehavior="Forever">
+            <DoubleAnimation
+                Storyboard.TargetName="PulseRingScale"
+                Storyboard.TargetProperty="ScaleX"
+                From="0.96" To="1.18" Duration="0:0:1.1" />
+            <DoubleAnimation
+                Storyboard.TargetName="PulseRingScale"
+                Storyboard.TargetProperty="ScaleY"
+                From="0.96" To="1.18" Duration="0:0:1.1" />
+            <DoubleAnimation
+                Storyboard.TargetName="PulseRingEllipse"
+                Storyboard.TargetProperty="Opacity"
+                From="0.72" To="0.0" Duration="0:0:1.1" />
+        </Storyboard>
+    </Page.Resources>
+
+    <Grid Background="{StaticResource BgCanvasBrush}">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <!-- Hidden MediaElement for synthesized studio audio cues -->
+        <MediaElement x:Name="CuePlayerElement"
+                      AutoPlay="False"
+                      Volume="0.65"
+                      Visibility="Collapsed" />
+
+        <!-- Studio Header Bar -->
+        <Border Grid.Row="0"
+                Background="#0D1018"
+                BorderBrush="#1E2538"
+                BorderThickness="0,0,0,1"
+                Padding="14,10">
+            <Grid>
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                </Grid.ColumnDefinitions>
+
+                <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="10" Height="10" Fill="{StaticResource RecCrimsonBrush}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                    <TextBlock Text="LumiaRec" FontSize="18" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                    <Border Background="#1B2336" BorderBrush="#2C3A57" BorderThickness="1" CornerRadius="4" Padding="5,1" Margin="6,0,0,0" VerticalAlignment="Center">
+                        <TextBlock Text="PRO" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" />
+                    </Border>
+                </StackPanel>
+
+                <Button Grid.Column="1"
+                        x:Name="HeaderStatusButton"
+                        Click="HeaderStatusButton_Click"
+                        Style="{StaticResource StudioChipButtonStyle}"
+                        Padding="10,5">
+                    <StackPanel Orientation="Horizontal">
+                        <Ellipse x:Name="HeaderStatusDot" Width="8" Height="8" Fill="{StaticResource AccentAmberBrush}" VerticalAlignment="Center" Margin="0,0,6,0" />
+                        <TextBlock x:Name="HeaderStatusText" Text="Проверка CMD..." FontSize="11" Foreground="{StaticResource TextPrimaryBrush}" VerticalAlignment="Center" />
+                    </StackPanel>
+                </Button>
+            </Grid>
+        </Border>
+
+        <!-- Recovery Banner for orphaned frames -->
+        <Border Grid.Row="1"
+                x:Name="RecoveryBanner"
+                Visibility="Collapsed"
+                Background="#261B0A"
+                BorderBrush="#8C5D14"
+                BorderThickness="0,0,0,1"
+                Padding="12,10">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <TextBlock x:Name="RecoveryText"
+                           Grid.Row="0"
+                           Text="Найдены несохранённые кадры прошлой записи."
+                           Foreground="#FFD580"
+                           FontSize="12"
+                           TextWrapping="Wrap"
+                           Margin="0,0,0,8" />
+                <Grid Grid.Row="1">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="10" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <Button Grid.Column="0"
+                            Content="Восстановить в MP4"
+                            Click="RecoverSessionButton_Click"
+                            Style="{StaticResource StudioPrimaryButtonStyle}"
+                            HorizontalAlignment="Stretch" />
+                    <Button Grid.Column="2"
+                            Content="Удалить"
+                            Click="DiscardSessionButton_Click"
+                            Style="{StaticResource StudioSecondaryButtonStyle}" />
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Main Pivot Navigation -->
+        <Pivot x:Name="MainPivot"
+               Grid.Row="2"
+               SelectionChanged="MainPivot_SelectionChanged"
+               Foreground="{StaticResource TextPrimaryBrush}">
+
+            <!-- TAB 1: RECORDER -->
+            <PivotItem>
+                <PivotItem.Header>
+                    <TextBlock Text="Запись" FontSize="16" FontWeight="SemiBold" />
+                </PivotItem.Header>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12,8,12,20">
+
+                        <!-- Active Profile Telemetry Banner -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <StackPanel Grid.Column="0">
+                                    <TextBlock Text="ПРОФИЛЬ ЗАПИСИ" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,2" />
+                                    <TextBlock x:Name="ProfileSummaryText" Text="720p • Авто-синхр • 8 Мбит/с • Мик" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" TextWrapping="Wrap" />
+                                </StackPanel>
+                                <TextBlock x:Name="StateBadgeText"
+                                           Grid.Column="1"
+                                           Text="ГОТОВ"
+                                           FontSize="11"
+                                           FontWeight="Bold"
+                                           Foreground="{StaticResource AccentGreenBrush}"
+                                           VerticalAlignment="Center"
+                                           Margin="8,0,0,0" />
+                            </Grid>
+                        </Border>
+
+                        <!-- Hero Circular Shutter Button & Timer -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Padding="14,16" Margin="0,0,0,12">
+                            <StackPanel HorizontalAlignment="Center">
+                                <Grid Width="136" Height="136" HorizontalAlignment="Center" Margin="0,2,0,10">
+                                    <Ellipse x:Name="PulseRingEllipse"
+                                             Width="130"
+                                             Height="130"
+                                             Stroke="{StaticResource RecCrimsonBrush}"
+                                             StrokeThickness="3"
+                                             Opacity="0"
+                                             RenderTransformOrigin="0.5,0.5">
+                                        <Ellipse.RenderTransform>
+                                            <ScaleTransform x:Name="PulseRingScale" ScaleX="1" ScaleY="1" />
+                                        </Ellipse.RenderTransform>
+                                    </Ellipse>
+
+                                    <Ellipse Width="116"
+                                             Height="116"
+                                             Stroke="#2B364F"
+                                             StrokeThickness="3"
+                                             Fill="#111623" />
+
+                                    <Button x:Name="ShutterButton"
+                                            Width="112"
+                                            Height="112"
+                                            Click="ShutterButton_Click"
+                                            Style="{StaticResource StudioShutterButtonStyle}">
+                                        <Grid Width="92" Height="92">
+                                            <Ellipse x:Name="ShutterCircle"
+                                                     Width="92"
+                                                     Height="92"
+                                                     Fill="{StaticResource RecCrimsonBrush}" />
+                                            <Border x:Name="ShutterStopSquare"
+                                                    Width="32"
+                                                    Height="32"
+                                                    CornerRadius="6"
+                                                    Background="#FFFFFF"
+                                                    Visibility="Collapsed"
+                                                    HorizontalAlignment="Center"
+                                                    VerticalAlignment="Center" />
+                                            <TextBlock x:Name="ShutterRecLabel"
+                                                       Text="REC"
+                                                       FontSize="18"
+                                                       FontWeight="Bold"
+                                                       Foreground="#FFFFFF"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center" />
+                                        </Grid>
+                                    </Button>
+                                </Grid>
+
+                                <TextBlock x:Name="TimerText"
+                                           Text="00:00.0"
+                                           FontFamily="Consolas"
+                                           FontSize="34"
+                                           FontWeight="Bold"
+                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                           HorizontalAlignment="Center" />
+
+                                <TextBlock x:Name="RecorderHintText"
+                                           Text="Нажми REC — после старта можно свернуть приложение"
+                                           FontSize="11"
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           HorizontalAlignment="Center"
+                                           TextAlignment="Center"
+                                           TextWrapping="Wrap"
+                                           Margin="0,4,0,12" />
+
+                                <!-- 4-Cell Live Telemetry Grid -->
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="6" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="6" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <Border Grid.Row="0" Grid.Column="0" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
+                                        <StackPanel>
+                                            <TextBlock Text="КАДРЫ" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock x:Name="TelemetryFramesText" Text="0" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="0" Grid.Column="2" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
+                                        <StackPanel>
+                                            <TextBlock Text="СР. FPS" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock x:Name="TelemetryFpsText" Text="0.0" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="2" Grid.Column="0" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
+                                        <StackPanel>
+                                            <TextBlock Text="БУФЕР" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock x:Name="TelemetryBufferText" Text="0.0 МБ" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                        </StackPanel>
+                                    </Border>
+
+                                    <Border Grid.Row="2" Grid.Column="2" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
+                                        <StackPanel>
+                                            <TextBlock Text="МИКРОФОН" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock x:Name="TelemetryAudioText" Text="Вкл" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" />
+                                        </StackPanel>
+                                    </Border>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Encoding Progress Card -->
+                        <Border x:Name="EncodingProgressCard"
+                                Visibility="Collapsed"
+                                Style="{StaticResource StudioCardBorderStyle}"
+                                BorderBrush="#00A6D6"
+                                Margin="0,0,0,12">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="EncodingStageText" Grid.Column="0" Text="Сборка MP4..." FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="EncodingPercentText" Grid.Column="1" Text="0%" FontFamily="Consolas" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" />
+                                </Grid>
+                                <ProgressBar x:Name="EncodingProgressBar" Minimum="0" Maximum="100" Value="0" Height="8" Foreground="{StaticResource AccentCyanBrush}" Background="#1F283D" Margin="0,0,0,10" />
+                                <Button Content="Отменить кодирование"
+                                        Click="CancelEncodingButton_Click"
+                                        Style="{StaticResource StudioSecondaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Quick Studio Presets -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="БЫСТРЫЕ ПРЕСЕТЫ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="6" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="6" />
+                                        <RowDefinition Height="Auto" />
+                                    </Grid.RowDefinitions>
+
+                                    <Button Grid.Row="0" Grid.Column="0" Content="Стандарт (720p)" Tag="standard" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="0" Grid.Column="2" Content="Про HD (1080p)" Tag="prohd" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="2" Grid.Column="0" Content="Таймлапс 2x" Tag="timelapse" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="2" Grid.Column="2" Content="Лёгкий (480p)" Tag="lite" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Quick Controls -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="БЫСТРЫЕ ПЕРЕКЛЮЧАТЕЛИ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+
+                                <ToggleSwitch x:Name="QuickMicToggle"
+                                              Header="Запись звука с микрофона"
+                                              OnContent="Вкл"
+                                              OffContent="Выкл"
+                                              Toggled="QuickMicToggle_Toggled"
+                                              Margin="0,0,0,8" />
+
+                                <ToggleSwitch x:Name="QuickToastToggle"
+                                              Header="Уведомление в шторке (кнопка Стоп)"
+                                              OnContent="Вкл"
+                                              OffContent="Выкл"
+                                              Toggled="QuickToastToggle_Toggled"
+                                              Margin="0,0,0,10" />
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Таймер старта" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="QuickCountdownCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickCountdownCombo_SelectionChanged">
+                                            <ComboBoxItem Content="Без задержки (0 с)" Tag="0" />
+                                            <ComboBoxItem Content="3 секунды" Tag="3" />
+                                            <ComboBoxItem Content="5 секунд" Tag="5" />
+                                            <ComboBoxItem Content="10 секунд" Tag="10" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Движок захвата" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="QuickEngineCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickEngineCombo_SelectionChanged">
+                                            <ComboBoxItem Content="Синхр. (надёжно)" Tag="0" />
+                                            <ComboBoxItem Content="Турбо (макс. FPS)" Tag="1" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Screenshot Tools -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="СКРИНШОТЫ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button x:Name="QuickShotButton"
+                                            Grid.Column="0"
+                                            Content="Скриншот (3с)"
+                                            Click="QuickShotButton_Click"
+                                            Style="{StaticResource StudioSecondaryButtonStyle}"
+                                            HorizontalAlignment="Stretch" />
+                                    <Button x:Name="QuickBurstButton"
+                                            Grid.Column="2"
+                                            Content="Серия 5 кадров"
+                                            Click="QuickBurstButton_Click"
+                                            Style="{StaticResource StudioSecondaryButtonStyle}"
+                                            HorizontalAlignment="Stretch" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <!-- TAB 2: GALLERY & TRIMMER -->
+            <PivotItem>
+                <PivotItem.Header>
+                    <TextBlock Text="Галерея" FontSize="16" FontWeight="SemiBold" />
+                </PivotItem.Header>
+                <Grid Margin="12,8,12,12">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="Auto" />
+                        <RowDefinition Height="*" />
+                    </Grid.RowDefinitions>
+
+                    <!-- Summary & Refresh bar -->
+                    <Border Grid.Row="0" Style="{StaticResource StudioCardBorderStyle}" Padding="10,8" Margin="0,0,0,10">
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*" />
+                                <ColumnDefinition Width="Auto" />
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                                <TextBlock Text="ВИДЕОЗАПИСИ" FontSize="10" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" />
+                                <TextBlock x:Name="LibrarySummaryText" Text="Загрузка..." FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                            </StackPanel>
+                            <Button Grid.Column="1" Content="Обновить" Click="RefreshLibraryButton_Click" Style="{StaticResource StudioChipButtonStyle}" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Empty State -->
+                    <Border x:Name="EmptyLibraryCard"
+                            Grid.Row="1"
+                            Style="{StaticResource StudioCardBorderStyle}"
+                            VerticalAlignment="Top"
+                            Visibility="Collapsed">
+                        <StackPanel Margin="8,16">
+                            <TextBlock Text="Пока нет записей" FontSize="16" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" HorizontalAlignment="Center" Margin="0,0,0,6" />
+                            <TextBlock Text="Все готовые MP4-файлы сохраняются в папку «Видео\\LumiaRec Pro» и сразу появляются здесь."
+                                       FontSize="12"
+                                       Foreground="{StaticResource TextSecondaryBrush}"
+                                       TextAlignment="Center"
+                                       TextWrapping="Wrap" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- Recordings ListView -->
+                    <ListView x:Name="RecordingsListView"
+                              Grid.Row="1"
+                              SelectionMode="None"
+                              IsItemClickEnabled="True"
+                              ItemClick="RecordingsListView_ItemClick">
+                        <ListView.ItemContainerStyle>
+                            <Style TargetType="ListViewItem">
+                                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                                <Setter Property="Padding" Value="0" />
+                                <Setter Property="Margin" Value="0,0,0,8" />
+                            </Style>
+                        </ListView.ItemContainerStyle>
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <Border Background="{StaticResource CardBgBrush}"
+                                        BorderBrush="{StaticResource CardBorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="9"
+                                        Padding="10">
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="64" />
+                                            <ColumnDefinition Width="10" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+
+                                        <Border Grid.Column="0" Width="64" Height="64" CornerRadius="6" Background="#0D111A" BorderBrush="#263149" BorderThickness="1">
+                                            <Grid>
+                                                <Image Source="{Binding Thumbnail}" Stretch="UniformToFill" />
+                                                <Border Background="#B0000000" CornerRadius="3" Padding="4,1" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="2">
+                                                    <TextBlock Text="{Binding DurationText}" FontSize="10" FontFamily="Consolas" Foreground="#FFFFFF" />
+                                                </Border>
+                                            </Grid>
+                                        </Border>
+
+                                        <StackPanel Grid.Column="2" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding DisplayName}" FontSize="14" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,0,4" />
+                                            <TextBlock Text="{Binding MetaLine}" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" TextTrimming="CharacterEllipsis" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </Grid>
+            </PivotItem>
+
+            <!-- TAB 3: SETTINGS -->
+            <PivotItem>
+                <PivotItem.Header>
+                    <TextBlock Text="Настройки" FontSize="16" FontWeight="SemiBold" />
+                </PivotItem.Header>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12,8,12,20">
+
+                        <!-- Video Settings -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="ПАРАМЕТРЫ ВИДЕО" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,10" />
+
+                                <TextBlock Text="Разрешение" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <ComboBox x:Name="SetResolutionCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed" Margin="0,0,0,10">
+                                    <ComboBoxItem Content="Нативное (полный экран)" Tag="0" />
+                                    <ComboBoxItem Content="Full HD 1080p (до 1080 по узкой стороне)" Tag="1" />
+                                    <ComboBoxItem Content="HD 720p (рекомендуется)" Tag="2" />
+                                    <ComboBoxItem Content="SD 480p (быстро и легко)" Tag="3" />
+                                </ComboBox>
+
+                                <TextBlock Text="Синхронизация кадров" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <ComboBox x:Name="SetTimingCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed" Margin="0,0,0,10">
+                                    <ComboBoxItem Content="Авто-синхронизация (реальное время)" Tag="0" />
+                                    <ComboBoxItem Content="Фиксированный FPS (для таймлапса)" Tag="1" />
+                                </ComboBox>
+
+                                <Grid Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Целевой FPS (для фикс. режима)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="SetFpsValueText" Grid.Column="1" Text="15 FPS" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                </Grid>
+                                <Slider x:Name="SetFpsSlider" Minimum="1" Maximum="30" Value="15" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
+
+                                <Grid Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Битрейт H.264" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="SetBitrateValueText" Grid.Column="1" Text="8 Мбит/с" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                </Grid>
+                                <Slider x:Name="SetBitrateSlider" Minimum="1" Maximum="25" Value="8" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
+
+                                <TextBlock Text="Скорость воспроизведения (таймлапс / слоумо)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <ComboBox x:Name="SetSpeedCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed">
+                                    <ComboBoxItem Content="0.5x (Замедленно)" Tag="0.5" />
+                                    <ComboBoxItem Content="1.0x (Обычная скорость + звук)" Tag="1.0" />
+                                    <ComboBoxItem Content="2.0x (Ускорение 2x)" Tag="2.0" />
+                                    <ComboBoxItem Content="4.0x (Ускорение 4x)" Tag="4.0" />
+                                </ComboBox>
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Audio Settings -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="ЗВУК И МИКРОФОН" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,8" />
+
+                                <ToggleSwitch x:Name="SetMicToggle"
+                                              Header="Записывать микрофон (при 1.0x авто-синхр)"
+                                              OnContent="Вкл"
+                                              OffContent="Выкл"
+                                              Toggled="SettingsToggle_Toggled"
+                                              Margin="0,0,0,8" />
+
+                                <TextBlock Text="Качество AAC" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <ComboBox x:Name="SetAudioQualityCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed" Margin="0,0,0,10">
+                                    <ComboBoxItem Content="Высокое (AAC High)" Tag="0" />
+                                    <ComboBoxItem Content="Среднее (AAC Medium)" Tag="1" />
+                                    <ComboBoxItem Content="Низкое (AAC Low)" Tag="2" />
+                                </ComboBox>
+
+                                <Grid Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Громкость дорожки" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="SetVolumeValueText" Grid.Column="1" Text="100%" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                </Grid>
+                                <Slider x:Name="SetVolumeSlider" Minimum="0" Maximum="150" Value="100" StepFrequency="5" ValueChanged="SettingsSlider_ValueChanged" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Capture & Automation Settings -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="ЗАХВАТ И АВТОМАТИЗАЦИЯ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,10" />
+
+                                <TextBlock Text="Интервал между кадрами (для таймлапса)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <Grid Margin="0,0,0,4">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Задержка sleep.exe" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="SetFrameDelayText" Grid.Column="1" Text="0 сек" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                </Grid>
+                                <Slider x:Name="SetFrameDelaySlider" Minimum="0" Maximum="10" Value="0" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
+
+                                <TextBlock Text="Авто-стоп по времени" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <ComboBox x:Name="SetMaxDurCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed" Margin="0,0,0,10">
+                                    <ComboBoxItem Content="Без ограничения" Tag="0" />
+                                    <ComboBoxItem Content="30 секунд" Tag="30" />
+                                    <ComboBoxItem Content="1 минута" Tag="60" />
+                                    <ComboBoxItem Content="3 минуты" Tag="180" />
+                                    <ComboBoxItem Content="5 минут" Tag="300" />
+                                    <ComboBoxItem Content="10 минут" Tag="600" />
+                                </ComboBox>
+
+                                <ToggleSwitch x:Name="SetSoundCuesToggle"
+                                              Header="Звуковые сигналы (отсчёт, старт, стоп)"
+                                              OnContent="Вкл"
+                                              OffContent="Выкл"
+                                              Toggled="SettingsToggle_Toggled"
+                                              Margin="0,0,0,8" />
+
+                                <ToggleSwitch x:Name="SetCleanupToggle"
+                                              Header="Удалять временные кадры после сборки MP4"
+                                              OnContent="Вкл"
+                                              OffContent="Выкл"
+                                              Toggled="SettingsToggle_Toggled" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Maintenance -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}">
+                            <StackPanel>
+                                <TextBlock Text="ОБСЛУЖИВАНИЕ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+                                <Button Content="Очистить временные кадры"
+                                        Click="ClearTempFramesButton_Click"
+                                        Style="{StaticResource StudioSecondaryButtonStyle}"
+                                        HorizontalAlignment="Stretch"
+                                        Margin="0,0,0,8" />
+                                <Button Content="Сбросить настройки по умолчанию"
+                                        Click="ResetDefaultsButton_Click"
+                                        Style="{StaticResource StudioDangerButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+
+            <!-- TAB 4: CMD / DIAGNOSTICS -->
+            <PivotItem>
+                <PivotItem.Header>
+                    <TextBlock Text="CMD" FontSize="16" FontWeight="SemiBold" />
+                </PivotItem.Header>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="12,8,12,20">
+
+                        <!-- Connection Status Card -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="СТАТУС CMD INJECTOR" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,8" />
+
+                                <Grid Margin="0,0,0,6">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Telnet-мост (127.0.0.1:9999)" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="DiagTelnetText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
+                                </Grid>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="ScreenCapture.exe в системе" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="DiagScreenCapText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
+                                </Grid>
+
+                                <TextBlock x:Name="DiagDetailsText"
+                                           Text="Нажми кнопку ниже для проверки подключения к CMD Injector."
+                                           FontSize="12"
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,10" />
+
+                                <Button x:Name="RunDiagnosticsButton"
+                                        Content="Проверить подключение"
+                                        Click="RunDiagnosticsButton_Click"
+                                        Style="{StaticResource StudioPrimaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Loopback Exemption Card -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="РАЗРЕШЕНИЕ LOOPBACK (ОДИН РАЗ)" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" Margin="0,0,0,6" />
+                                <TextBlock Text="UWP-приложениям Windows 10 Mobile по умолчанию запрещено подключаться к 127.0.0.1. Выполни эту команду один раз в CMD Injector (вкладка Terminal):"
+                                           FontSize="12"
+                                           Foreground="{StaticResource TextSecondaryBrush}"
+                                           TextWrapping="Wrap"
+                                           Margin="0,0,0,8" />
+
+                                <Border Background="#0B0E15" BorderBrush="#263149" BorderThickness="1" CornerRadius="6" Padding="8" Margin="0,0,0,8">
+                                    <TextBox x:Name="LoopbackCommandBox"
+                                             IsReadOnly="True"
+                                             TextWrapping="Wrap"
+                                             FontFamily="Consolas"
+                                             FontSize="11"
+                                             Foreground="{StaticResource AccentCyanBrush}"
+                                             Background="Transparent"
+                                             BorderThickness="0" />
+                                </Border>
+
+                                <Button Content="Скопировать команду"
+                                        Click="CopyLoopbackCommandButton_Click"
+                                        Style="{StaticResource StudioSecondaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Endpoint Config -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                            <StackPanel>
+                                <TextBlock Text="ПАРАМЕТРЫ ПОДКЛЮЧЕНИЯ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,8" />
+
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="2*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Хост" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,3" />
+                                        <Border Background="#0B0E15" BorderBrush="#263149" BorderThickness="1" CornerRadius="6">
+                                            <TextBox x:Name="EndpointHostBox" Background="Transparent" BorderThickness="0" Text="127.0.0.1" />
+                                        </Border>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Порт" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,3" />
+                                        <Border Background="#0B0E15" BorderBrush="#263149" BorderThickness="1" CornerRadius="6">
+                                            <TextBox x:Name="EndpointPortBox" Background="Transparent" BorderThickness="0" Text="9999" InputScope="Number" />
+                                        </Border>
+                                    </StackPanel>
+                                </Grid>
+
+                                <TextBlock Text="Путь к ScreenCapture.exe" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,3" />
+                                <Border Background="#0B0E15" BorderBrush="#263149" BorderThickness="1" CornerRadius="6" Margin="0,0,0,10">
+                                    <TextBox x:Name="EndpointPathBox" Background="Transparent" BorderThickness="0" Text="C:\Windows\System32\ScreenCapture.exe" />
+                                </Border>
+
+                                <Button Content="Сохранить параметры CMD"
+                                        Click="SaveEndpointButton_Click"
+                                        Style="{StaticResource StudioSecondaryButtonStyle}"
+                                        HorizontalAlignment="Stretch" />
+                            </StackPanel>
+                        </Border>
+
+                        <!-- Live Log Viewer -->
+                        <Border Style="{StaticResource StudioCardBorderStyle}">
+                            <StackPanel>
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="6" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="ЖУРНАЛ РАБОТЫ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" />
+                                    <Button Grid.Column="1" Content="Копировать" Click="CopyLogButton_Click" Style="{StaticResource StudioChipButtonStyle}" />
+                                    <Button Grid.Column="3" Content="Очистить" Click="ClearLogButton_Click" Style="{StaticResource StudioChipButtonStyle}" />
+                                </Grid>
+
+                                <Border Background="#0A0D14" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="6" Padding="8">
+                                    <TextBox x:Name="DiagLogBox"
+                                             IsReadOnly="True"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             Height="180"
+                                             FontFamily="Consolas"
+                                             FontSize="10"
+                                             Foreground="#B9C6DF"
+                                             Background="Transparent"
+                                             BorderThickness="0"
+                                             ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                                </Border>
+                            </StackPanel>
+                        </Border>
+
+                    </StackPanel>
+                </ScrollViewer>
+            </PivotItem>
+        </Pivot>
+
+        <!-- Studio Player & Trimmer Overlay -->
+        <Grid x:Name="PlayerOverlayGrid"
+              Grid.Row="0"
+              Grid.RowSpan="3"
+              Background="#F207090E"
+              Visibility="Collapsed">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <Border Grid.Row="0" Background="#0D1018" BorderBrush="#1E2538" BorderThickness="0,0,0,1" Padding="12,10">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                        <TextBlock x:Name="PlayerTitleText" Text="Видео" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="PlayerMetaText" Text="" FontSize="11" Foreground="{StaticResource TextSecondaryBrush}" />
+                    </StackPanel>
+                    <Button Grid.Column="1" Content="Закрыть" Click="ClosePlayerButton_Click" Style="{StaticResource StudioChipButtonStyle}" />
+                </Grid>
+            </Border>
+
+            <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+                <StackPanel Margin="12,10,12,20">
+                    <Border Background="#000000" BorderBrush="#263149" BorderThickness="1" CornerRadius="8" Margin="0,0,0,12">
+                        <MediaElement x:Name="PreviewMediaElement"
+                                      AreTransportControlsEnabled="True"
+                                      AutoPlay="False"
+                                      Height="260"
+                                      Stretch="Uniform" />
+                    </Border>
+
+                    <!-- Non-destructive Trimmer -->
+                    <Border Style="{StaticResource StudioCardBorderStyle}" Margin="0,0,0,12">
+                        <StackPanel>
+                            <TextBlock Text="ОБРЕЗКА ВИДЕО (ТРИММЕР)" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,8" />
+
+                            <Grid Margin="0,0,0,2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Начало" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock x:Name="TrimStartLabel" Grid.Column="1" Text="00:00" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                            </Grid>
+                            <Slider x:Name="TrimStartSlider" Minimum="0" Maximum="10" Value="0" ValueChanged="TrimSlider_ValueChanged" Margin="0,0,0,6" />
+
+                            <Grid Margin="0,0,0,2">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="Auto" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Grid.Column="0" Text="Конец" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                <TextBlock x:Name="TrimEndLabel" Grid.Column="1" Text="00:10" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                            </Grid>
+                            <Slider x:Name="TrimEndSlider" Minimum="0" Maximum="10" Value="10" ValueChanged="TrimSlider_ValueChanged" Margin="0,0,0,8" />
+
+                            <ProgressBar x:Name="TrimProgressBar"
+                                         Minimum="0"
+                                         Maximum="100"
+                                         Value="0"
+                                         Height="6"
+                                         Foreground="{StaticResource AccentCyanBrush}"
+                                         Visibility="Collapsed"
+                                         Margin="0,0,0,8" />
+
+                            <Button x:Name="SaveTrimButton"
+                                    Content="Сохранить обрезанную копию"
+                                    Click="SaveTrimButton_Click"
+                                    Style="{StaticResource StudioPrimaryButtonStyle}"
+                                    HorizontalAlignment="Stretch" />
+                        </StackPanel>
+                    </Border>
+
+                    <!-- File Actions -->
+                    <Grid>
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="8" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="8" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+
+                        <Button Grid.Row="0" Grid.Column="0" Content="Переименовать" Click="RenameVideoButton_Click" Style="{StaticResource StudioSecondaryButtonStyle}" HorizontalAlignment="Stretch" />
+                        <Button Grid.Row="0" Grid.Column="2" Content="Поделиться" Click="ShareVideoButton_Click" Style="{StaticResource StudioSecondaryButtonStyle}" HorizontalAlignment="Stretch" />
+                        <Button Grid.Row="2" Grid.Column="0" Content="Открыть в плеере" Click="OpenExternalVideoButton_Click" Style="{StaticResource StudioSecondaryButtonStyle}" HorizontalAlignment="Stretch" />
+                        <Button Grid.Row="2" Grid.Column="2" Content="Удалить файл" Click="DeleteVideoButton_Click" Style="{StaticResource StudioDangerButtonStyle}" HorizontalAlignment="Stretch" />
+                    </Grid>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+
+        <!-- Full-screen Countdown Overlay -->
+        <Grid x:Name="CountdownOverlayGrid"
+              Grid.Row="0"
+              Grid.RowSpan="3"
+              Background="#E6090B10"
+              Visibility="Collapsed">
+            <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="24">
+                <TextBlock x:Name="CountdownTitleText"
+                           Text="ПОДГОТОВКА К ЗАПИСИ"
+                           FontSize="12"
+                           FontWeight="Bold"
+                           Foreground="{StaticResource AccentCyanBrush}"
+                           HorizontalAlignment="Center"
+                           Margin="0,0,0,12" />
+                <TextBlock x:Name="CountdownBigNumberText"
+                           Text="3"
+                           FontSize="84"
+                           FontWeight="Bold"
+                           Foreground="{StaticResource RecCrimsonBrush}"
+                           HorizontalAlignment="Center"
+                           Margin="0,0,0,16" />
+                <Button Content="Отменить"
+                        Click="CancelCountdownButton_Click"
+                        Style="{StaticResource StudioSecondaryButtonStyle}"
+                        MinWidth="150"
+                        HorizontalAlignment="Center" />
+            </StackPanel>
+        </Grid>
+    </Grid>
+</Page>

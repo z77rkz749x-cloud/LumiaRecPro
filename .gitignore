@@ -1,0 +1,21 @@
+# Build artifacts & IDE files
+bin/
+obj/
+AppPackages/
+BundleArtifacts/
+artifact/
+out_*/
+.vs/
+*.user
+*.suo
+*.pfx
+*.appx
+*.appxbundle
+*.appxupload
+*.cer
+*.nupkg
+project.lock.json
+
+# OS files
+.DS_Store
+Thumbs.db

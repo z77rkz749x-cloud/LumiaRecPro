@@ -1,0 +1,1072 @@
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
+using LumiaRecPro.Models;
+using LumiaRecPro.Services;
+using Windows.ApplicationModel.DataTransfer;
+using Windows.Foundation.Metadata;
+using Windows.Storage;
+using Windows.Storage.Streams;
+using Windows.UI;
+using Windows.UI.Core;
+using Windows.UI.Xaml;
+using Windows.UI.Xaml.Controls;
+using Windows.UI.Xaml.Controls.Primitives;
+using Windows.UI.Xaml.Media;
+using Windows.UI.Xaml.Navigation;
+
+namespace LumiaRecPro
+{
+    public sealed partial class MainPage : Page
+    {
+        private RecorderSettings _settings;
+        private readonly RecordingSessionManager _session = RecordingSessionManager.Instance;
+        private readonly ObservableCollection<RecordingItem> _recordings = new ObservableCollection<RecordingItem>();
+
+        private RecordingItem _selectedRecording;
+        private IRandomAccessStream _previewStream;
+        private CancellationTokenSource _trimCts;
+        private bool _isUiSyncing;
+        private bool _isDiagnosticsRunning;
+        private bool _isTrimming;
+        private bool _isPulseActive;
+
+        public MainPage()
+        {
+            this.InitializeComponent();
+
+            _settings = RecorderSettings.Load();
+            _session.Initialize(CuePlayerElement, Dispatcher);
+
+            _session.TelemetryUpdated += Session_TelemetryUpdated;
+            _session.RecordingCompleted += Session_RecordingCompleted;
+            _session.ErrorOccurred += Session_ErrorOccurred;
+            AppLogger.LogUpdated += AppLogger_LogUpdated;
+
+            RecordingsListView.ItemsSource = _recordings;
+            LoopbackCommandBox.Text = _session.Telnet.GetLoopbackExemptionCommand();
+
+            try
+            {
+                DataTransferManager.GetForCurrentView().DataRequested += MainPage_DataRequested;
+            }
+            catch
+            {
+                // Ignore if DataTransferManager is unavailable in host context.
+            }
+
+            SyncAllControlsFromSettings();
+            RefreshLogView();
+        }
+
+        protected override async void OnNavigatedTo(NavigationEventArgs e)
+        {
+            base.OnNavigatedTo(e);
+
+#if HAS_WINDOWS_MOBILE
+            if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
+            {
+                Windows.Phone.UI.Input.HardwareButtons.BackPressed += HardwareButtons_BackPressed;
+            }
+#endif
+
+            await CheckPendingRecoveryAsync();
+            await RefreshLibraryAsync();
+            var unused = RunDiagnosticsAsync(true);
+
+            string arg = !string.IsNullOrEmpty(App.PendingToastArgument)
+                ? App.PendingToastArgument
+                : (e != null ? e.Parameter as string : null);
+
+            if (!string.IsNullOrEmpty(arg))
+            {
+                App.PendingToastArgument = null;
+                HandleToastAction(arg);
+            }
+        }
+
+        protected override void OnNavigatedFrom(NavigationEventArgs e)
+        {
+            base.OnNavigatedFrom(e);
+
+#if HAS_WINDOWS_MOBILE
+            if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
+            {
+                Windows.Phone.UI.Input.HardwareButtons.BackPressed -= HardwareButtons_BackPressed;
+            }
+#endif
+        }
+
+#if HAS_WINDOWS_MOBILE
+        private void HardwareButtons_BackPressed(object sender, Windows.Phone.UI.Input.BackPressedEventArgs e)
+        {
+            if (CountdownOverlayGrid.Visibility == Visibility.Visible)
+            {
+                _session.CancelCountdown();
+                e.Handled = true;
+                return;
+            }
+
+            if (PlayerOverlayGrid.Visibility == Visibility.Visible)
+            {
+                ClosePlayerOverlay();
+                e.Handled = true;
+            }
+        }
+#endif
+
+        public async void HandleToastAction(string argument)
+        {
+            if (string.IsNullOrEmpty(argument))
+            {
+                return;
+            }
+
+            if (argument.IndexOf("stop_recording", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                MainPivot.SelectedIndex = 0;
+                await _session.StopRecordingAsync();
+            }
+            else if (argument.IndexOf("open_library", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                MainPivot.SelectedIndex = 1;
+                await RefreshLibraryAsync();
+            }
+        }
+
+        private async Task CheckPendingRecoveryAsync()
+        {
+            int count = await _session.GetPendingRecoveryFrameCountAsync();
+            if (count > 0)
+            {
+                RecoveryText.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Найдено {0} несохранённых кадров от прошлой сессии. Собрать из них MP4?",
+                    count);
+                RecoveryBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                RecoveryBanner.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        private void SyncAllControlsFromSettings()
+        {
+            _isUiSyncing = true;
+            try
+            {
+                ProfileSummaryText.Text = _settings.GetSummaryText();
+                TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
+                TelemetryAudioText.Foreground = new SolidColorBrush(
+                    _settings.RecordMicrophone
+                        ? Color.FromArgb(255, 0, 230, 118)
+                        : Color.FromArgb(255, 142, 155, 181));
+
+                QuickMicToggle.IsOn = _settings.RecordMicrophone;
+                QuickToastToggle.IsOn = _settings.ShowNotifications;
+                SelectComboByTag(QuickCountdownCombo, _settings.CountdownSeconds.ToString(CultureInfo.InvariantCulture));
+                SelectComboByTag(QuickEngineCombo, ((int)_settings.CaptureMode).ToString(CultureInfo.InvariantCulture));
+
+                SelectComboByTag(SetResolutionCombo, ((int)_settings.Resolution).ToString(CultureInfo.InvariantCulture));
+                SelectComboByTag(SetTimingCombo, ((int)_settings.TimingMode).ToString(CultureInfo.InvariantCulture));
+                SetFpsSlider.Value = _settings.TargetFps;
+                SetFpsValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} FPS", _settings.TargetFps);
+
+                SetBitrateSlider.Value = _settings.BitrateMbps;
+                SetBitrateValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} Мбит/с", _settings.BitrateMbps);
+
+                SelectComboByTag(SetSpeedCombo, _settings.SpeedMultiplier.ToString("0.0", CultureInfo.InvariantCulture));
+
+                SetMicToggle.IsOn = _settings.RecordMicrophone;
+                SelectComboByTag(SetAudioQualityCombo, ((int)_settings.AudioQuality).ToString(CultureInfo.InvariantCulture));
+                SetVolumeSlider.Value = _settings.AudioVolumePercent;
+                SetVolumeValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0}%", _settings.AudioVolumePercent);
+
+                SetFrameDelaySlider.Value = _settings.FrameDelaySeconds;
+                SetFrameDelayText.Text = string.Format(CultureInfo.InvariantCulture, "{0} сек", _settings.FrameDelaySeconds);
+                SelectComboByTag(SetMaxDurCombo, _settings.MaxDurationSeconds.ToString(CultureInfo.InvariantCulture));
+
+                SetSoundCuesToggle.IsOn = _settings.EnableSoundCues;
+                SetCleanupToggle.IsOn = _settings.AutoCleanupTempFrames;
+
+                EndpointHostBox.Text = _settings.TelnetHost;
+                EndpointPortBox.Text = _settings.TelnetPort.ToString(CultureInfo.InvariantCulture);
+                EndpointPathBox.Text = _settings.ScreenCapturePath;
+            }
+            finally
+            {
+                _isUiSyncing = false;
+            }
+        }
+
+        private static void SelectComboByTag(ComboBox combo, string tagValue)
+        {
+            if (combo == null || combo.Items == null)
+            {
+                return;
+            }
+
+            for (int i = 0; i < combo.Items.Count; i++)
+            {
+                var item = combo.Items[i] as ComboBoxItem;
+                if (item != null && item.Tag != null && string.Equals(item.Tag.ToString(), tagValue, StringComparison.OrdinalIgnoreCase))
+                {
+                    combo.SelectedIndex = i;
+                    return;
+                }
+            }
+
+            if (combo.Items.Count > 0 && combo.SelectedIndex < 0)
+            {
+                combo.SelectedIndex = 0;
+            }
+        }
+
+        private static string GetComboTag(ComboBox combo, string fallback)
+        {
+            if (combo == null)
+            {
+                return fallback;
+            }
+            var item = combo.SelectedItem as ComboBoxItem;
+            if (item != null && item.Tag != null)
+            {
+                return item.Tag.ToString();
+            }
+            return fallback;
+        }
+
+        private void ApplySettingsAndSave()
+        {
+            _settings.Save();
+            ProfileSummaryText.Text = _settings.GetSummaryText();
+            TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
+            TelemetryAudioText.Foreground = new SolidColorBrush(
+                _settings.RecordMicrophone
+                    ? Color.FromArgb(255, 0, 230, 118)
+                    : Color.FromArgb(255, 142, 155, 181));
+        }
+
+        // --- Session Events ---
+
+        private void Session_TelemetryUpdated(object sender, CaptureTelemetry t)
+        {
+            if (t == null)
+            {
+                return;
+            }
+
+            if (t.State == RecorderState.Countdown)
+            {
+                CountdownTitleText.Text = !string.IsNullOrEmpty(t.StatusMessage) ? t.StatusMessage.ToUpperInvariant() : "ПОДГОТОВКА";
+                CountdownBigNumberText.Text = t.CountdownRemaining.ToString(CultureInfo.InvariantCulture);
+                CountdownOverlayGrid.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                CountdownOverlayGrid.Visibility = Visibility.Collapsed;
+            }
+
+            if (t.State == RecorderState.Recording)
+            {
+                SetPulseActive(true);
+                ShutterRecLabel.Visibility = Visibility.Collapsed;
+                ShutterStopSquare.Visibility = Visibility.Visible;
+                ShutterButton.IsEnabled = true;
+                QuickShotButton.IsEnabled = false;
+                QuickBurstButton.IsEnabled = false;
+                StateBadgeText.Text = "ЗАПИСЬ";
+                StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 229, 57, 53));
+
+                TimerText.Text = FormatTimer(t.Elapsed);
+                TelemetryFramesText.Text = t.FrameCount.ToString(CultureInfo.InvariantCulture);
+                TelemetryFpsText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}", t.EffectiveFps);
+                TelemetryBufferText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0} МБ", t.BufferMegabytes);
+                TelemetryAudioText.Text = t.IsAudioRecording ? "Запись" : (_settings.RecordMicrophone ? "Недост." : "Выкл");
+                RecorderHintText.Text = t.StatusMessage ?? "Идёт запись экрана...";
+                EncodingProgressCard.Visibility = Visibility.Collapsed;
+            }
+            else if (t.State == RecorderState.Stopping)
+            {
+                SetPulseActive(false);
+                ShutterButton.IsEnabled = false;
+                StateBadgeText.Text = "СТОП";
+                StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 179, 0));
+                RecorderHintText.Text = t.StatusMessage ?? "Завершение...";
+            }
+            else if (t.State == RecorderState.Encoding)
+            {
+                SetPulseActive(false);
+                ShutterButton.IsEnabled = false;
+                QuickShotButton.IsEnabled = false;
+                QuickBurstButton.IsEnabled = false;
+                StateBadgeText.Text = "MP4";
+                StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 200, 255));
+                EncodingProgressCard.Visibility = Visibility.Visible;
+                EncodingProgressBar.Value = t.EncodingProgress;
+                EncodingPercentText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0}%", t.EncodingProgress);
+                EncodingStageText.Text = t.EncodingProgress < 35.0 ? "Подготовка кадров..." : "Рендеринг H.264 MP4...";
+                RecorderHintText.Text = t.StatusMessage ?? "Идёт сборка видео...";
+            }
+            else
+            {
+                SetPulseActive(false);
+                ShutterRecLabel.Visibility = Visibility.Visible;
+                ShutterStopSquare.Visibility = Visibility.Collapsed;
+                ShutterButton.IsEnabled = true;
+                QuickShotButton.IsEnabled = true;
+                QuickBurstButton.IsEnabled = true;
+                EncodingProgressCard.Visibility = Visibility.Collapsed;
+                StateBadgeText.Text = "ГОТОВ";
+                StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
+                if (!string.IsNullOrEmpty(t.StatusMessage))
+                {
+                    RecorderHintText.Text = t.StatusMessage;
+                }
+            }
+        }
+
+        private void SetPulseActive(bool active)
+        {
+            if (active == _isPulseActive)
+            {
+                return;
+            }
+
+            _isPulseActive = active;
+            if (active)
+            {
+                RecordingPulseStoryboard.Begin();
+            }
+            else
+            {
+                RecordingPulseStoryboard.Stop();
+                PulseRingEllipse.Opacity = 0;
+            }
+        }
+
+        private async void Session_RecordingCompleted(object sender, StorageFile file)
+        {
+            RecoveryBanner.Visibility = Visibility.Collapsed;
+            await RefreshLibraryAsync();
+            if (file != null)
+            {
+                RecorderHintText.Text = "Сохранено: " + file.Name;
+            }
+        }
+
+        private async void Session_ErrorOccurred(object sender, string message)
+        {
+            await ShowAlertAsync("Внимание", message);
+        }
+
+        private async void AppLogger_LogUpdated(object sender, EventArgs e)
+        {
+            await Dispatcher.RunAsync(CoreDispatcherPriority.Low, RefreshLogView);
+        }
+
+        private void RefreshLogView()
+        {
+            if (DiagLogBox != null)
+            {
+                DiagLogBox.Text = AppLogger.GetAllText();
+            }
+        }
+
+        private static string FormatTimer(TimeSpan elapsed)
+        {
+            if (elapsed.TotalHours >= 1.0)
+            {
+                return elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            }
+            int tenths = elapsed.Milliseconds / 100;
+            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}.{2}", (int)elapsed.TotalMinutes, elapsed.Seconds, tenths);
+        }
+
+        // --- Recorder Tab Handlers ---
+
+        private async void ShutterButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_session.State == RecorderState.Recording)
+            {
+                await _session.StopRecordingAsync();
+            }
+            else if (_session.State == RecorderState.Idle || _session.State == RecorderState.Error)
+            {
+                TimerText.Text = "00:00.0";
+                TelemetryFramesText.Text = "0";
+                TelemetryFpsText.Text = "0.0";
+                TelemetryBufferText.Text = "0.0 МБ";
+                await _session.StartRecordingAsync(_settings);
+            }
+        }
+
+        private void CancelCountdownButton_Click(object sender, RoutedEventArgs e)
+        {
+            _session.CancelCountdown();
+        }
+
+        private void CancelEncodingButton_Click(object sender, RoutedEventArgs e)
+        {
+            _session.CancelEncoding();
+        }
+
+        private void PresetButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_session.State != RecorderState.Idle && _session.State != RecorderState.Error)
+            {
+                return;
+            }
+
+            var btn = sender as Button;
+            string tag = btn != null && btn.Tag != null ? btn.Tag.ToString() : null;
+            if (string.IsNullOrEmpty(tag))
+            {
+                return;
+            }
+
+            _settings.ApplyPreset(tag);
+            _settings.Save();
+            SyncAllControlsFromSettings();
+            RecorderHintText.Text = "Применён пресет: " + _settings.GetSummaryText();
+        }
+
+        private void QuickMicToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+            _settings.RecordMicrophone = QuickMicToggle.IsOn;
+            _isUiSyncing = true;
+            SetMicToggle.IsOn = _settings.RecordMicrophone;
+            _isUiSyncing = false;
+            ApplySettingsAndSave();
+        }
+
+        private void QuickToastToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+            _settings.ShowNotifications = QuickToastToggle.IsOn;
+            ApplySettingsAndSave();
+        }
+
+        private void QuickCountdownCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+            int val;
+            if (int.TryParse(GetComboTag(QuickCountdownCombo, "3"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+            {
+                _settings.CountdownSeconds = val;
+                ApplySettingsAndSave();
+            }
+        }
+
+        private void QuickEngineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+            int val;
+            if (int.TryParse(GetComboTag(QuickEngineCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+            {
+                _settings.CaptureMode = (CaptureEngineMode)val;
+                ApplySettingsAndSave();
+            }
+        }
+
+        private async void QuickShotButton_Click(object sender, RoutedEventArgs e)
+        {
+            await _session.TakeScreenshotsAsync(_settings, 1, _settings.ScreenshotDelaySeconds);
+        }
+
+        private async void QuickBurstButton_Click(object sender, RoutedEventArgs e)
+        {
+            await _session.TakeScreenshotsAsync(_settings, 5, _settings.ScreenshotDelaySeconds);
+        }
+
+        private async void RecoverSessionButton_Click(object sender, RoutedEventArgs e)
+        {
+            RecoveryBanner.Visibility = Visibility.Collapsed;
+            await _session.RecoverPendingSessionAsync(_settings);
+        }
+
+        private async void DiscardSessionButton_Click(object sender, RoutedEventArgs e)
+        {
+            RecoveryBanner.Visibility = Visibility.Collapsed;
+            await _session.DiscardPendingSessionAsync();
+        }
+
+        // --- Settings Tab Handlers ---
+
+        private void SettingsControl_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+
+            int resVal;
+            if (int.TryParse(GetComboTag(SetResolutionCombo, "2"), NumberStyles.Integer, CultureInfo.InvariantCulture, out resVal))
+            {
+                _settings.Resolution = (ResolutionPreset)resVal;
+            }
+
+            int timingVal;
+            if (int.TryParse(GetComboTag(SetTimingCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out timingVal))
+            {
+                _settings.TimingMode = (TimingMode)timingVal;
+            }
+
+            double speedVal;
+            if (double.TryParse(GetComboTag(SetSpeedCombo, "1.0"), NumberStyles.Float, CultureInfo.InvariantCulture, out speedVal))
+            {
+                _settings.SpeedMultiplier = speedVal;
+            }
+
+            int audioVal;
+            if (int.TryParse(GetComboTag(SetAudioQualityCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out audioVal))
+            {
+                _settings.AudioQuality = (AudioQualityPreset)audioVal;
+            }
+
+            int maxDurVal;
+            if (int.TryParse(GetComboTag(SetMaxDurCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDurVal))
+            {
+                _settings.MaxDurationSeconds = maxDurVal;
+            }
+
+            ApplySettingsAndSave();
+        }
+
+        private void SettingsSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+
+            _settings.TargetFps = (int)Math.Round(SetFpsSlider.Value);
+            SetFpsValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} FPS", _settings.TargetFps);
+
+            _settings.BitrateMbps = (int)Math.Round(SetBitrateSlider.Value);
+            SetBitrateValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} Мбит/с", _settings.BitrateMbps);
+
+            _settings.AudioVolumePercent = (int)Math.Round(SetVolumeSlider.Value);
+            SetVolumeValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0}%", _settings.AudioVolumePercent);
+
+            _settings.FrameDelaySeconds = (int)Math.Round(SetFrameDelaySlider.Value);
+            SetFrameDelayText.Text = string.Format(CultureInfo.InvariantCulture, "{0} сек", _settings.FrameDelaySeconds);
+
+            ApplySettingsAndSave();
+        }
+
+        private void SettingsToggle_Toggled(object sender, RoutedEventArgs e)
+        {
+            if (_isUiSyncing) return;
+
+            _settings.RecordMicrophone = SetMicToggle.IsOn;
+            _isUiSyncing = true;
+            QuickMicToggle.IsOn = _settings.RecordMicrophone;
+            _isUiSyncing = false;
+
+            _settings.EnableSoundCues = SetSoundCuesToggle.IsOn;
+            _settings.AutoCleanupTempFrames = SetCleanupToggle.IsOn;
+
+            ApplySettingsAndSave();
+        }
+
+        private async void ClearTempFramesButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_session.State != RecorderState.Idle)
+            {
+                await ShowAlertAsync("Занято", "Останови активную запись или кодирование перед очисткой буфера.");
+                return;
+            }
+
+            await _session.DiscardPendingSessionAsync();
+            RecoveryBanner.Visibility = Visibility.Collapsed;
+            await ShowAlertAsync("Готово", "Временный буфер кадров очищен.");
+        }
+
+        private async void ResetDefaultsButton_Click(object sender, RoutedEventArgs e)
+        {
+            _settings.ResetToDefaults();
+            _settings.Save();
+            SyncAllControlsFromSettings();
+            await ShowAlertAsync("Сброшено", "Восстановлены стандартные студийные настройки.");
+        }
+
+        // --- Gallery & Studio Trimmer ---
+
+        private async void MainPivot_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (MainPivot.SelectedIndex == 1)
+            {
+                await RefreshLibraryAsync();
+            }
+        }
+
+        private async void RefreshLibraryButton_Click(object sender, RoutedEventArgs e)
+        {
+            await RefreshLibraryAsync();
+        }
+
+        private async Task RefreshLibraryAsync()
+        {
+            try
+            {
+                List<RecordingItem> list = await _session.Library.LoadRecordingsAsync(Dispatcher);
+                _recordings.Clear();
+                ulong totalBytes = 0;
+
+                for (int i = 0; i < list.Count; i++)
+                {
+                    _recordings.Add(list[i]);
+                    totalBytes += list[i].SizeBytes;
+                }
+
+                EmptyLibraryCard.Visibility = _recordings.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+                LibrarySummaryText.Text = _recordings.Count == 0
+                    ? "Нет файлов"
+                    : string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Записей: {0} • Общий размер: {1}",
+                        _recordings.Count,
+                        VideoLibraryService.FormatSize(totalBytes));
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Не удалось загрузить галерею", ex);
+                LibrarySummaryText.Text = "Ошибка чтения библиотеки Видео";
+            }
+        }
+
+        private async void RecordingsListView_ItemClick(object sender, ItemClickEventArgs e)
+        {
+            var item = e.ClickedItem as RecordingItem;
+            if (item == null)
+            {
+                return;
+            }
+            await OpenPlayerOverlayAsync(item);
+        }
+
+        private async Task OpenPlayerOverlayAsync(RecordingItem item)
+        {
+            ClosePreviewStream();
+            _selectedRecording = item;
+
+            PlayerTitleText.Text = item.DisplayName;
+            PlayerMetaText.Text = item.MetaLine;
+            TrimProgressBar.Visibility = Visibility.Collapsed;
+            SaveTrimButton.IsEnabled = true;
+
+            double totalSec = Math.Max(1.0, item.Duration.TotalSeconds);
+            _isUiSyncing = true;
+            try
+            {
+                TrimStartSlider.Minimum = 0;
+                TrimStartSlider.Maximum = totalSec;
+                TrimStartSlider.Value = 0;
+
+                TrimEndSlider.Minimum = 0;
+                TrimEndSlider.Maximum = totalSec;
+                TrimEndSlider.Value = totalSec;
+
+                TrimStartLabel.Text = "00:00";
+                TrimEndLabel.Text = VideoLibraryService.FormatDuration(TimeSpan.FromSeconds(totalSec));
+            }
+            finally
+            {
+                _isUiSyncing = false;
+            }
+
+            try
+            {
+                _previewStream = await item.File.OpenReadAsync();
+                PreviewMediaElement.SetSource(_previewStream, item.File.ContentType);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка открытия видео в плеере", ex);
+            }
+
+            PlayerOverlayGrid.Visibility = Visibility.Visible;
+        }
+
+        private void ClosePlayerButton_Click(object sender, RoutedEventArgs e)
+        {
+            ClosePlayerOverlay();
+        }
+
+        private void ClosePlayerOverlay()
+        {
+            if (_trimCts != null && !_trimCts.IsCancellationRequested)
+            {
+                _trimCts.Cancel();
+            }
+            PreviewMediaElement.Stop();
+            ClosePreviewStream();
+            PlayerOverlayGrid.Visibility = Visibility.Collapsed;
+            _selectedRecording = null;
+        }
+
+        private void ClosePreviewStream()
+        {
+            if (_previewStream != null)
+            {
+                try
+                {
+                    _previewStream.Dispose();
+                }
+                catch
+                {
+                    // Ignore dispose race.
+                }
+                _previewStream = null;
+            }
+        }
+
+        private void TrimSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
+        {
+            if (_isUiSyncing)
+            {
+                return;
+            }
+
+            _isUiSyncing = true;
+            try
+            {
+                double maxSec = TrimEndSlider.Maximum;
+                double minGap = Math.Min(0.5, maxSec * 0.25);
+
+                if (sender == TrimStartSlider && TrimStartSlider.Value > TrimEndSlider.Value - minGap)
+                {
+                    TrimStartSlider.Value = Math.Max(0.0, TrimEndSlider.Value - minGap);
+                }
+                else if (sender == TrimEndSlider && TrimEndSlider.Value < TrimStartSlider.Value + minGap)
+                {
+                    TrimEndSlider.Value = Math.Min(maxSec, TrimStartSlider.Value + minGap);
+                }
+
+                TrimStartLabel.Text = VideoLibraryService.FormatDuration(TimeSpan.FromSeconds(TrimStartSlider.Value));
+                TrimEndLabel.Text = VideoLibraryService.FormatDuration(TimeSpan.FromSeconds(TrimEndSlider.Value));
+            }
+            finally
+            {
+                _isUiSyncing = false;
+            }
+        }
+
+        private async void SaveTrimButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedRecording == null || _isTrimming)
+            {
+                return;
+            }
+
+            _isTrimming = true;
+            SaveTrimButton.IsEnabled = false;
+            TrimProgressBar.Value = 0;
+            TrimProgressBar.Visibility = Visibility.Visible;
+            _trimCts = new CancellationTokenSource();
+
+            try
+            {
+                double totalSec = Math.Max(1.0, _selectedRecording.Duration.TotalSeconds);
+                TimeSpan start = TimeSpan.FromSeconds(TrimStartSlider.Value);
+                TimeSpan endTrim = TimeSpan.FromSeconds(Math.Max(0.0, totalSec - TrimEndSlider.Value));
+
+                StorageFolder folder = await _session.Library.GetOrCreateVideosFolderAsync();
+                var progress = new Progress<double>(pct =>
+                {
+                    TrimProgressBar.Value = pct;
+                });
+
+                StorageFile trimmed = await _session.Encoder.TrimVideoAsync(
+                    _selectedRecording.File,
+                    folder,
+                    start,
+                    endTrim,
+                    progress,
+                    _trimCts.Token);
+
+                await RefreshLibraryAsync();
+                await ShowAlertAsync("Обрезка готова", "Сохранена копия: " + trimmed.Name);
+            }
+            catch (OperationCanceledException)
+            {
+                AppLogger.Warn("Обрезка видео отменена.");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка обрезки видео", ex);
+                await ShowAlertAsync("Ошибка", ex.Message);
+            }
+            finally
+            {
+                if (_trimCts != null)
+                {
+                    _trimCts.Dispose();
+                    _trimCts = null;
+                }
+                TrimProgressBar.Visibility = Visibility.Collapsed;
+                SaveTrimButton.IsEnabled = true;
+                _isTrimming = false;
+            }
+        }
+
+        private async void RenameVideoButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedRecording == null)
+            {
+                return;
+            }
+
+            var inputBox = new TextBox
+            {
+                Text = _selectedRecording.DisplayName,
+                Margin = new Thickness(0, 8, 0, 0)
+            };
+
+            var dialog = new ContentDialog
+            {
+                Title = "Переименовать запись",
+                Content = inputBox,
+                PrimaryButtonText = "Сохранить",
+                SecondaryButtonText = "Отмена"
+            };
+
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(inputBox.Text))
+            {
+                try
+                {
+                    PreviewMediaElement.Stop();
+                    ClosePreviewStream();
+                    await _session.Library.RenameAsync(_selectedRecording, inputBox.Text);
+                    PlayerTitleText.Text = _selectedRecording.DisplayName;
+                    _previewStream = await _selectedRecording.File.OpenReadAsync();
+                    PreviewMediaElement.SetSource(_previewStream, _selectedRecording.File.ContentType);
+                }
+                catch (Exception ex)
+                {
+                    await ShowAlertAsync("Ошибка переименования", ex.Message);
+                }
+            }
+        }
+
+        private void ShareVideoButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedRecording == null)
+            {
+                return;
+            }
+
+            try
+            {
+                DataTransferManager.ShowShareUI();
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Не удалось открыть меню Поделиться", ex);
+            }
+        }
+
+        private void MainPage_DataRequested(DataTransferManager sender, DataRequestedEventArgs args)
+        {
+            if (_selectedRecording == null || _selectedRecording.File == null)
+            {
+                return;
+            }
+
+            DataPackage requestData = args.Request.Data;
+            requestData.Properties.Title = _selectedRecording.DisplayName;
+            requestData.Properties.Description = "Запись экрана из LumiaRec Pro";
+            requestData.SetStorageItems(new IStorageItem[] { _selectedRecording.File });
+        }
+
+        private async void OpenExternalVideoButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedRecording == null)
+            {
+                return;
+            }
+
+            PreviewMediaElement.Stop();
+            await _session.Library.OpenExternallyAsync(_selectedRecording);
+        }
+
+        private async void DeleteVideoButton_Click(object sender, RoutedEventArgs e)
+        {
+            if (_selectedRecording == null)
+            {
+                return;
+            }
+
+            var dialog = new ContentDialog
+            {
+                Title = "Удалить запись?",
+                Content = string.Format(CultureInfo.InvariantCulture, "Файл «{0}» будет удалён с устройства.", _selectedRecording.FileName),
+                PrimaryButtonText = "Удалить",
+                SecondaryButtonText = "Отмена"
+            };
+
+            ContentDialogResult result = await dialog.ShowAsync();
+            if (result == ContentDialogResult.Primary)
+            {
+                RecordingItem target = _selectedRecording;
+                ClosePlayerOverlay();
+                try
+                {
+                    await _session.Library.DeleteAsync(target);
+                    await RefreshLibraryAsync();
+                }
+                catch (Exception ex)
+                {
+                    await ShowAlertAsync("Ошибка удаления", ex.Message);
+                }
+            }
+        }
+
+        // --- CMD / Diagnostics Handlers ---
+
+        private void HeaderStatusButton_Click(object sender, RoutedEventArgs e)
+        {
+            MainPivot.SelectedIndex = 3;
+        }
+
+        private async void RunDiagnosticsButton_Click(object sender, RoutedEventArgs e)
+        {
+            await RunDiagnosticsAsync(false);
+        }
+
+        private async Task RunDiagnosticsAsync(bool silent)
+        {
+            if (_isDiagnosticsRunning)
+            {
+                return;
+            }
+
+            _isDiagnosticsRunning = true;
+            RunDiagnosticsButton.IsEnabled = false;
+            HeaderStatusText.Text = "Проверка CMD...";
+            HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 255, 179, 0));
+
+            try
+            {
+                DiagnosticResult res = await _session.Telnet.TestAndDiagnoseAsync(
+                    _settings.TelnetHost,
+                    _settings.TelnetPort,
+                    _settings.ScreenCapturePath);
+
+                LoopbackCommandBox.Text = res.LoopbackCommand;
+
+                DiagTelnetText.Text = res.TelnetConnected ? "Подключено" : "Нет ответа";
+                DiagTelnetText.Foreground = new SolidColorBrush(
+                    res.TelnetConnected
+                        ? Color.FromArgb(255, 0, 230, 118)
+                        : Color.FromArgb(255, 229, 57, 53));
+
+                DiagScreenCapText.Text = res.ScreenCaptureFound ? "Найден" : "Не найден";
+                DiagScreenCapText.Foreground = new SolidColorBrush(
+                    res.ScreenCaptureFound
+                        ? Color.FromArgb(255, 0, 230, 118)
+                        : Color.FromArgb(255, 229, 57, 53));
+
+                DiagDetailsText.Text = res.Details;
+
+                if (res.TelnetConnected && res.ScreenCaptureFound)
+                {
+                    HeaderStatusText.Text = "CMD готов";
+                    HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                }
+                else
+                {
+                    HeaderStatusText.Text = "Нужен CMD";
+                    HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 229, 57, 53));
+                    if (!silent && !string.IsNullOrEmpty(res.ErrorMessage))
+                    {
+                        await ShowAlertAsync("Диагностика CMD", res.ErrorMessage);
+                    }
+                }
+            }
+            finally
+            {
+                RunDiagnosticsButton.IsEnabled = true;
+                _isDiagnosticsRunning = false;
+            }
+        }
+
+        private void CopyLoopbackCommandButton_Click(object sender, RoutedEventArgs e)
+        {
+            CopyTextToClipboard(LoopbackCommandBox.Text);
+            DiagDetailsText.Text = "Команда CheckNetIsolation скопирована в буфер обмена. Выполни её в терминале CMD Injector!";
+        }
+
+        private async void SaveEndpointButton_Click(object sender, RoutedEventArgs e)
+        {
+            _settings.TelnetHost = string.IsNullOrWhiteSpace(EndpointHostBox.Text) ? "127.0.0.1" : EndpointHostBox.Text.Trim();
+
+            int port;
+            if (int.TryParse(EndpointPortBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out port) && port > 0 && port <= 65535)
+            {
+                _settings.TelnetPort = port;
+            }
+            else
+            {
+                _settings.TelnetPort = 9999;
+                EndpointPortBox.Text = "9999";
+            }
+
+            _settings.ScreenCapturePath = string.IsNullOrWhiteSpace(EndpointPathBox.Text)
+                ? @"C:\Windows\System32\ScreenCapture.exe"
+                : EndpointPathBox.Text.Trim();
+
+            _settings.Save();
+            await RunDiagnosticsAsync(false);
+        }
+
+        private void CopyLogButton_Click(object sender, RoutedEventArgs e)
+        {
+            CopyTextToClipboard(AppLogger.GetAllText());
+            DiagDetailsText.Text = "Журнал событий скопирован в буфер обмена.";
+        }
+
+        private void ClearLogButton_Click(object sender, RoutedEventArgs e)
+        {
+            AppLogger.Clear();
+        }
+
+        private static void CopyTextToClipboard(string text)
+        {
+            try
+            {
+                var pkg = new DataPackage();
+                pkg.SetText(text ?? string.Empty);
+                Clipboard.SetContent(pkg);
+            }
+            catch
+            {
+                // Ignore clipboard errors.
+            }
+        }
+
+        private async Task ShowAlertAsync(string title, string message)
+        {
+            try
+            {
+                var dialog = new ContentDialog
+                {
+                    Title = title ?? "Информация",
+                    Content = new TextBlock
+                    {
+                        Text = message ?? string.Empty,
+                        TextWrapping = TextWrapping.Wrap
+                    },
+                    PrimaryButtonText = "ОК"
+                };
+                await dialog.ShowAsync();
+            }
+            catch
+            {
+                // Avoid throwing if a ContentDialog is already open.
+            }
+        }
+    }
+}
