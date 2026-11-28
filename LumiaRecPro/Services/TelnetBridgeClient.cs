@@ -232,14 +232,37 @@ namespace LumiaRecPro.Services
             return session;
         }
 
+        public async Task<bool> IsNativeEngineBundledAsync()
+        {
+            try
+            {
+                IStorageItem assetsItem = await Package.Current.InstalledLocation.TryGetItemAsync("Assets");
+                var assetsFolder = assetsItem as StorageFolder;
+                if (assetsFolder == null) return false;
+
+                IStorageItem engineItem = await assetsFolder.TryGetItemAsync("Engine");
+                var engineFolder = engineItem as StorageFolder;
+                if (engineFolder == null) return false;
+
+                IStorageItem exeItem = await engineFolder.TryGetItemAsync("LumiaCaptureEngine.exe");
+                return exeItem is StorageFile;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
         public async Task<DiagnosticResult> TestAndDiagnoseAsync(string host, int port, string screenCapturePath)
         {
+            bool bundled = await IsNativeEngineBundledAsync();
             var result = new DiagnosticResult
             {
                 PackageFamilyName = GetPackageFamilyName(),
                 LoopbackCommand = GetLoopbackExemptionCommand(),
                 TelnetConnected = false,
                 ScreenCaptureFound = false,
+                NativeEngineBundled = bundled,
                 ResolvedHost = string.Empty,
                 ResolvedPort = 0,
                 ResolvedScreenCapturePath = string.Empty,
@@ -349,9 +372,10 @@ namespace LumiaRecPro.Services
 
                         result.Details = string.Format(
                             CultureInfo.InvariantCulture,
-                            "Telnet {0}:{1} = ОК; Захватчик = {2}",
+                            "Telnet {0}:{1} = ОК; Движок = {2}; ScreenCapture = {3}",
                             result.ResolvedHost,
                             result.ResolvedPort,
+                            result.NativeEngineBundled ? "GPU H.264 (до 60 FPS)" : "Не встроен",
                             result.ScreenCaptureFound ? result.ResolvedScreenCapturePath : "Не найден");
 
                         AppLogger.Info(result.Details);

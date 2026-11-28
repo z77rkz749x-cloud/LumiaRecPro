@@ -193,14 +193,16 @@
 
                         <!-- Hero Circular Shutter Button & Timer -->
                         <Border Style="{StaticResource StudioCardBorderStyle}" Padding="14,16" Margin="0,0,0,12">
-                            <StackPanel HorizontalAlignment="Center">
-                                <Grid Width="136" Height="136" HorizontalAlignment="Center" Margin="0,2,0,10">
+                            <StackPanel HorizontalAlignment="Stretch">
+                                <Grid Width="136" Height="136" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,2,0,10">
                                     <Ellipse x:Name="PulseRingEllipse"
                                              Width="130"
                                              Height="130"
                                              Stroke="{StaticResource RecCrimsonBrush}"
                                              StrokeThickness="3"
                                              Opacity="0"
+                                             HorizontalAlignment="Center"
+                                             VerticalAlignment="Center"
                                              RenderTransformOrigin="0.5,0.5">
                                         <Ellipse.RenderTransform>
                                             <ScaleTransform x:Name="PulseRingScale" ScaleX="1" ScaleY="1" />
@@ -211,17 +213,23 @@
                                              Height="116"
                                              Stroke="#2B364F"
                                              StrokeThickness="3"
-                                             Fill="#111623" />
+                                             Fill="#111623"
+                                             HorizontalAlignment="Center"
+                                             VerticalAlignment="Center" />
 
                                     <Button x:Name="ShutterButton"
                                             Width="112"
                                             Height="112"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
                                             Click="ShutterButton_Click"
                                             Style="{StaticResource StudioShutterButtonStyle}">
-                                        <Grid Width="92" Height="92">
+                                        <Grid Width="92" Height="92" HorizontalAlignment="Center" VerticalAlignment="Center">
                                             <Ellipse x:Name="ShutterCircle"
                                                      Width="92"
                                                      Height="92"
+                                                     HorizontalAlignment="Center"
+                                                     VerticalAlignment="Center"
                                                      Fill="{StaticResource RecCrimsonBrush}" />
                                             <Border x:Name="ShutterStopSquare"
                                                     Width="32"
@@ -251,7 +259,7 @@
                                            HorizontalAlignment="Center" />
 
                                 <TextBlock x:Name="RecorderHintText"
-                                           Text="Нажми REC — после старта можно свернуть приложение"
+                                           Text="Нажми REC — запись до 60 FPS напрямую в H.264 MP4"
                                            FontSize="11"
                                            Foreground="{StaticResource TextSecondaryBrush}"
                                            HorizontalAlignment="Center"
@@ -260,7 +268,7 @@
                                            Margin="0,4,0,12" />
 
                                 <!-- 4-Cell Live Telemetry Grid -->
-                                <Grid>
+                                <Grid HorizontalAlignment="Stretch">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="6" />
@@ -288,15 +296,15 @@
 
                                     <Border Grid.Row="2" Grid.Column="0" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
                                         <StackPanel>
-                                            <TextBlock Text="БУФЕР" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock Text="РАЗМЕР MP4" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
                                             <TextBlock x:Name="TelemetryBufferText" Text="0.0 МБ" FontFamily="Consolas" FontSize="15" FontWeight="Bold" Foreground="{StaticResource TextPrimaryBrush}" />
                                         </StackPanel>
                                     </Border>
 
                                     <Border Grid.Row="2" Grid.Column="2" Background="#0D111A" BorderBrush="#1F273B" BorderThickness="1" CornerRadius="7" Padding="10,7">
                                         <StackPanel>
-                                            <TextBlock Text="МИКРОФОН" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
-                                            <TextBlock x:Name="TelemetryAudioText" Text="Вкл" FontSize="14" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" />
+                                            <TextBlock x:Name="TelemetryCell4Label" Text="МИКРОФОН" FontSize="10" Foreground="{StaticResource TextSecondaryBrush}" />
+                                            <TextBlock x:Name="TelemetryAudioText" Text="Вкл" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentGreenBrush}" TextTrimming="CharacterEllipsis" />
                                         </StackPanel>
                                     </Border>
                                 </Grid>
@@ -342,10 +350,10 @@
                                         <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
 
-                                    <Button Grid.Row="0" Grid.Column="0" Content="Стандарт (720p)" Tag="standard" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
-                                    <Button Grid.Row="0" Grid.Column="2" Content="Про HD (1080p)" Tag="prohd" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
-                                    <Button Grid.Row="2" Grid.Column="0" Content="Таймлапс 2x" Tag="timelapse" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
-                                    <Button Grid.Row="2" Grid.Column="2" Content="Лёгкий (480p)" Tag="lite" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="0" Grid.Column="0" Content="HD 60 FPS" Tag="hd60" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="0" Grid.Column="2" Content="Full HD 60" Tag="fhd60" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="2" Grid.Column="0" Content="Full HD 30" Tag="fhd30" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
+                                    <Button Grid.Row="2" Grid.Column="2" Content="Лёгкий 480p" Tag="lite480" Click="PresetButton_Click" Style="{StaticResource StudioChipButtonStyle}" HorizontalAlignment="Stretch" />
                                 </Grid>
                             </StackPanel>
                         </Border>
@@ -369,6 +377,33 @@
                                               Toggled="QuickToastToggle_Toggled"
                                               Margin="0,0,0,10" />
 
+                                <Grid Margin="0,0,0,8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <StackPanel Grid.Column="0">
+                                        <TextBlock Text="Разрешение" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="QuickResolutionCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickResolutionCombo_SelectionChanged">
+                                            <ComboBoxItem Content="Нативное" Tag="0" />
+                                            <ComboBoxItem Content="Full HD 1080p" Tag="1" />
+                                            <ComboBoxItem Content="HD 720p" Tag="2" />
+                                            <ComboBoxItem Content="SD 480p" Tag="3" />
+                                            <ComboBoxItem Content="Компакт 360p" Tag="4" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                    <StackPanel Grid.Column="2">
+                                        <TextBlock Text="Частота FPS" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                        <ComboBox x:Name="QuickFpsCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickFpsCombo_SelectionChanged">
+                                            <ComboBoxItem Content="60 FPS" Tag="60" />
+                                            <ComboBoxItem Content="30 FPS" Tag="30" />
+                                            <ComboBoxItem Content="24 FPS" Tag="24" />
+                                            <ComboBoxItem Content="15 FPS" Tag="15" />
+                                        </ComboBox>
+                                    </StackPanel>
+                                </Grid>
+
                                 <Grid>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -387,8 +422,8 @@
                                     <StackPanel Grid.Column="2">
                                         <TextBlock Text="Движок захвата" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                                         <ComboBox x:Name="QuickEngineCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickEngineCombo_SelectionChanged">
-                                            <ComboBoxItem Content="Синхр. (надёжно)" Tag="0" />
-                                            <ComboBoxItem Content="Турбо (макс. FPS)" Tag="1" />
+                                            <ComboBoxItem Content="GPU H.264 (до 60 FPS)" Tag="0" />
+                                            <ComboBoxItem Content="Legacy (ScreenCap)" Tag="1" />
                                         </ComboBox>
                                     </StackPanel>
                                 </Grid>
@@ -528,9 +563,10 @@
                                     <ComboBoxItem Content="Full HD 1080p (до 1080 по узкой стороне)" Tag="1" />
                                     <ComboBoxItem Content="HD 720p (рекомендуется)" Tag="2" />
                                     <ComboBoxItem Content="SD 480p (быстро и легко)" Tag="3" />
+                                    <ComboBoxItem Content="Компакт 360p (минимум места)" Tag="4" />
                                 </ComboBox>
 
-                                <TextBlock Text="Синхронизация кадров" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <TextBlock Text="Синхронизация (для режима Legacy)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                                 <ComboBox x:Name="SetTimingCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed" Margin="0,0,0,10">
                                     <ComboBoxItem Content="Авто-синхронизация (реальное время)" Tag="0" />
                                     <ComboBoxItem Content="Фиксированный FPS (для таймлапса)" Tag="1" />
@@ -541,10 +577,10 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="Целевой FPS (для фикс. режима)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
-                                    <TextBlock x:Name="SetFpsValueText" Grid.Column="1" Text="15 FPS" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                    <TextBlock Grid.Column="0" Text="Частота кадров (FPS)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
+                                    <TextBlock x:Name="SetFpsValueText" Grid.Column="1" Text="60 FPS" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
                                 </Grid>
-                                <Slider x:Name="SetFpsSlider" Minimum="1" Maximum="30" Value="15" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
+                                <Slider x:Name="SetFpsSlider" Minimum="1" Maximum="60" Value="60" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
 
                                 <Grid Margin="0,0,0,4">
                                     <Grid.ColumnDefinitions>
@@ -552,9 +588,9 @@
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="Битрейт H.264" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" />
-                                    <TextBlock x:Name="SetBitrateValueText" Grid.Column="1" Text="8 Мбит/с" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
+                                    <TextBlock x:Name="SetBitrateValueText" Grid.Column="1" Text="12 Мбит/с" FontFamily="Consolas" FontSize="12" Foreground="{StaticResource AccentCyanBrush}" />
                                 </Grid>
-                                <Slider x:Name="SetBitrateSlider" Minimum="1" Maximum="25" Value="8" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
+                                <Slider x:Name="SetBitrateSlider" Minimum="1" Maximum="35" Value="12" StepFrequency="1" ValueChanged="SettingsSlider_ValueChanged" Margin="0,0,0,8" />
 
                                 <TextBlock Text="Скорость воспроизведения (таймлапс / слоумо)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                                 <ComboBox x:Name="SetSpeedCombo" HorizontalAlignment="Stretch" SelectionChanged="SettingsControl_Changed">
@@ -602,7 +638,7 @@
                             <StackPanel>
                                 <TextBlock Text="ЗАХВАТ И АВТОМАТИЗАЦИЯ" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentCyanBrush}" Margin="0,0,0,10" />
 
-                                <TextBlock Text="Интервал между кадрами (для таймлапса)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
+                                <TextBlock Text="Интервал между кадрами (для режима Legacy)" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                                 <Grid Margin="0,0,0,4">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -677,13 +713,22 @@
                                     <TextBlock x:Name="DiagTelnetText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
                                 </Grid>
 
-                                <Grid Margin="0,0,0,10">
+                                <Grid Margin="0,0,0,6">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Grid.Column="0" Text="ScreenCapture.exe в системе" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
                                     <TextBlock x:Name="DiagScreenCapText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
+                                </Grid>
+
+                                <Grid Margin="0,0,0,10">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Grid.Column="0" Text="Движок GPU H.264 (до 60 FPS)" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="DiagEngineText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
                                 </Grid>
 
                                 <TextBlock x:Name="DiagDetailsText"

@@ -189,7 +189,7 @@ namespace LumiaRecPro.Services
             profile.Video.Bitrate = (uint)(Math.Max(1, settings.BitrateMbps) * 1000000);
 
             int outputFps = settings.TimingMode == TimingMode.FixedFps
-                ? Math.Max(1, Math.Min(30, settings.TargetFps))
+                ? Math.Max(1, Math.Min(60, settings.TargetFps))
                 : ComputeAverageFps(addedCount, composition.Duration);
 
             profile.Video.FrameRate.Numerator = (uint)outputFps;
@@ -354,6 +354,9 @@ namespace LumiaRecPro.Services
                 case ResolutionPreset.Sd480p:
                     maxShortEdge = 480;
                     break;
+                case ResolutionPreset.Compact360p:
+                    maxShortEdge = 360;
+                    break;
                 default:
                     maxShortEdge = 720;
                     break;
@@ -365,9 +368,9 @@ namespace LumiaRecPro.Services
             uint w = (uint)Math.Round(srcWidth * scale);
             uint h = (uint)Math.Round(srcHeight * scale);
 
-            // H.264 / MediaFoundation requires even dimensions.
-            w = (w / 2) * 2;
-            h = (h / 2) * 2;
+            // H.264 / MediaFoundation requires dimensions aligned to 4 for NV12 & hardware MFTs.
+            w = (w / 4) * 4;
+            h = (h / 4) * 4;
 
             if (w < 160) w = 160;
             if (h < 160) h = 160;
@@ -491,7 +494,7 @@ namespace LumiaRecPro.Services
             if (settings.TimingMode == TimingMode.FixedFps)
             {
                 double fixedMs = (1000.0 / Math.Max(1, settings.TargetFps)) / speed;
-                fixedMs = ClampDouble(fixedMs, 33.0, 5000.0);
+                fixedMs = ClampDouble(fixedMs, 16.0, 5000.0);
                 for (int i = 0; i < count; i++)
                 {
                     durations[i] = fixedMs;
@@ -525,7 +528,7 @@ namespace LumiaRecPro.Services
                     if (matched[i] && matched[i + 1])
                     {
                         double dtMs = ((timestamps[frameIndices[i + 1]] - timestamps[frameIndices[i]]) * 1000.0) / speed;
-                        dtMs = ClampDouble(dtMs, 33.0, 2500.0);
+                        dtMs = ClampDouble(dtMs, 16.0, 2500.0);
                         durations[i] = dtMs;
                         totalDeltaMs += dtMs;
                         deltaCount++;
@@ -536,7 +539,7 @@ namespace LumiaRecPro.Services
                     }
                 }
 
-                double avgMs = deltaCount > 0 ? ClampDouble(totalDeltaMs / deltaCount, 33.0, 2500.0) : (1000.0 / Math.Max(1, settings.TargetFps)) / speed;
+                double avgMs = deltaCount > 0 ? ClampDouble(totalDeltaMs / deltaCount, 16.0, 2500.0) : (1000.0 / Math.Max(1, settings.TargetFps)) / speed;
                 for (int i = 0; i < count; i++)
                 {
                     if (durations[i] <= 0.0)
@@ -558,7 +561,7 @@ namespace LumiaRecPro.Services
                 fallbackMs = (1000.0 / Math.Max(1, settings.TargetFps)) / speed;
             }
 
-            fallbackMs = ClampDouble(fallbackMs, 33.0, 2500.0);
+            fallbackMs = ClampDouble(fallbackMs, 16.0, 2500.0);
             for (int i = 0; i < count; i++)
             {
                 durations[i] = fallbackMs;
@@ -600,12 +603,24 @@ namespace LumiaRecPro.Services
         {
             if (duration.TotalSeconds <= 0.1)
             {
-                return 15;
+                return 30;
             }
             int fps = (int)Math.Round(frameCount / duration.TotalSeconds);
             if (fps < 5) fps = 5;
-            if (fps > 30) fps = 30;
+            if (fps > 60) fps = 60;
             return fps;
+        }
+
+        public async Task<StorageFile> SaveReadyMp4Async(StorageFile sourceMp4, StorageFolder outputFolder)
+        {
+            if (sourceMp4 == null || outputFolder == null)
+            {
+                throw new ArgumentNullException("sourceMp4");
+            }
+
+            string outputName = string.Format(CultureInfo.InvariantCulture, "LumiaRec_{0:yyyyMMdd_HHmmss}.mp4", DateTime.Now);
+            StorageFile dest = await sourceMp4.CopyAsync(outputFolder, outputName, NameCollisionOption.GenerateUniqueName);
+            return dest;
         }
 
         private static double ClampDouble(double v, double min, double max)

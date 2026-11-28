@@ -116,6 +116,7 @@ def check_csproj_and_sln():
     declared_compile = set()
     declared_xaml = set()
     declared_content = set()
+    conditional_content = set()
     declared_manifest = set()
 
     for el in root.findall(".//ms:Compile", ns):
@@ -128,8 +129,11 @@ def check_csproj_and_sln():
             declared_xaml.add(inc)
     for el in root.findall(".//ms:Content", ns):
         inc = el.attrib.get("Include", "").replace("\\", "/")
+        cond = el.attrib.get("Condition", "")
         if inc:
             declared_content.add(inc)
+            if "Exists(" in cond:
+                conditional_content.add(inc)
     for el in root.findall(".//ms:AppxManifest", ns):
         inc = el.attrib.get("Include", "").replace("\\", "/")
         if inc:
@@ -163,7 +167,7 @@ def check_csproj_and_sln():
 
     for missing in sorted(disk_png - declared_content):
         err(f".png asset on disk missing from LumiaRecPro.csproj <Content>: {missing}")
-    for c in sorted(declared_content):
+    for c in sorted(declared_content - conditional_content):
         if not os.path.isfile(os.path.join(PROJ_DIR, c)):
             err(f"LumiaRecPro.csproj <Content> missing on disk: {c}")
 
@@ -422,12 +426,33 @@ def check_csharp_files():
                 err(f"Unclosed curly brace (depth={depth}) in {rel(full)}")
 
 
+def check_native_engine():
+    cpp_path = os.path.join(ROOT, "NativeCaptureEngine", "LumiaCaptureEngine.cpp")
+    if not os.path.isfile(cpp_path):
+        err("Missing NativeCaptureEngine/LumiaCaptureEngine.cpp")
+        return
+    raw = open(cpp_path, "r", encoding="utf-8").read()
+    stripped = strip_cs_strings_and_comments(raw)
+    depth = 0
+    for ch in stripped:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                err("Unbalanced closing brace in NativeCaptureEngine/LumiaCaptureEngine.cpp")
+                return
+    if depth != 0:
+        err(f"Unclosed curly brace (depth={depth}) in NativeCaptureEngine/LumiaCaptureEngine.cpp")
+
+
 def main():
     known_targets = check_csproj_and_sln()
     check_png_assets()
     check_manifest(known_targets)
     check_xaml_files()
     check_csharp_files()
+    check_native_engine()
 
     if errors:
         print(f"VALIDATION FAILED ({len(errors)} error(s)):", file=sys.stderr)

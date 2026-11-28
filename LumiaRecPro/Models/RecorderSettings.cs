@@ -9,7 +9,8 @@ namespace LumiaRecPro.Models
         Native = 0,
         FullHd1080p = 1,
         Hd720p = 2,
-        Sd480p = 3
+        Sd480p = 3,
+        Compact360p = 4
     }
 
     public enum TimingMode
@@ -20,8 +21,8 @@ namespace LumiaRecPro.Models
 
     public enum CaptureEngineMode
     {
-        SequentialSafe = 0,
-        TurboParallel = 1
+        NativeGpuH264 = 0,
+        LegacyScreenCapture = 1
     }
 
     public enum AudioQualityPreset
@@ -34,6 +35,7 @@ namespace LumiaRecPro.Models
     public sealed class RecorderSettings
     {
         private const string Prefix = "LumiaRecPro_";
+        private const int CurrentSchemaVersion = 2;
 
         public ResolutionPreset Resolution { get; set; }
         public TimingMode TimingMode { get; set; }
@@ -68,8 +70,8 @@ namespace LumiaRecPro.Models
         {
             Resolution = ResolutionPreset.Hd720p;
             TimingMode = TimingMode.RealTimeSync;
-            TargetFps = 15;
-            BitrateMbps = 8;
+            TargetFps = 60;
+            BitrateMbps = 12;
             SpeedMultiplier = 1.0;
 
             RecordMicrophone = true;
@@ -77,7 +79,7 @@ namespace LumiaRecPro.Models
             AudioVolumePercent = 100;
 
             CountdownSeconds = 3;
-            CaptureMode = CaptureEngineMode.SequentialSafe;
+            CaptureMode = CaptureEngineMode.NativeGpuH264;
             FrameDelaySeconds = 0;
             MaxDurationSeconds = 0;
 
@@ -97,11 +99,12 @@ namespace LumiaRecPro.Models
             try
             {
                 var values = ApplicationData.Current.LocalSettings.Values;
+                int schema = GetInt(values, "SchemaVersion", 1);
 
-                settings.Resolution = ClampEnum(GetInt(values, "Resolution", (int)ResolutionPreset.Hd720p), ResolutionPreset.Native, ResolutionPreset.Sd480p);
+                settings.Resolution = ClampEnum(GetInt(values, "Resolution", (int)ResolutionPreset.Hd720p), ResolutionPreset.Native, ResolutionPreset.Compact360p);
                 settings.TimingMode = ClampEnum(GetInt(values, "TimingMode", (int)TimingMode.RealTimeSync), TimingMode.RealTimeSync, TimingMode.FixedFps);
-                settings.TargetFps = ClampInt(GetInt(values, "TargetFps", 15), 1, 30);
-                settings.BitrateMbps = ClampInt(GetInt(values, "BitrateMbps", 8), 1, 25);
+                settings.TargetFps = ClampInt(GetInt(values, "TargetFps", 60), 1, 60);
+                settings.BitrateMbps = ClampInt(GetInt(values, "BitrateMbps", 12), 1, 35);
                 settings.SpeedMultiplier = ClampDouble(GetDouble(values, "SpeedMultiplier", 1.0), 0.25, 8.0);
 
                 settings.RecordMicrophone = GetBool(values, "RecordMicrophone", true);
@@ -109,7 +112,7 @@ namespace LumiaRecPro.Models
                 settings.AudioVolumePercent = ClampInt(GetInt(values, "AudioVolumePercent", 100), 0, 150);
 
                 settings.CountdownSeconds = ClampInt(GetInt(values, "CountdownSeconds", 3), 0, 15);
-                settings.CaptureMode = ClampEnum(GetInt(values, "CaptureMode", (int)CaptureEngineMode.SequentialSafe), CaptureEngineMode.SequentialSafe, CaptureEngineMode.TurboParallel);
+                settings.CaptureMode = ClampEnum(GetInt(values, "CaptureMode", (int)CaptureEngineMode.NativeGpuH264), CaptureEngineMode.NativeGpuH264, CaptureEngineMode.LegacyScreenCapture);
                 settings.FrameDelaySeconds = ClampInt(GetInt(values, "FrameDelaySeconds", 0), 0, 10);
                 settings.MaxDurationSeconds = ClampInt(GetInt(values, "MaxDurationSeconds", 0), 0, 3600);
 
@@ -121,6 +124,20 @@ namespace LumiaRecPro.Models
                 settings.TelnetHost = GetString(values, "TelnetHost", "127.0.0.1");
                 settings.TelnetPort = ClampInt(GetInt(values, "TelnetPort", 9999), 1, 65535);
                 settings.ScreenCapturePath = GetString(values, "ScreenCapturePath", @"C:\Windows\System32\ScreenCapture.exe");
+
+                if (schema < CurrentSchemaVersion)
+                {
+                    if (settings.TargetFps <= 15)
+                    {
+                        settings.TargetFps = 60;
+                    }
+                    if (settings.BitrateMbps <= 8)
+                    {
+                        settings.BitrateMbps = 12;
+                    }
+                    settings.CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    settings.Save();
+                }
             }
             catch
             {
@@ -135,10 +152,11 @@ namespace LumiaRecPro.Models
             {
                 var values = ApplicationData.Current.LocalSettings.Values;
 
+                values[Prefix + "SchemaVersion"] = CurrentSchemaVersion;
                 values[Prefix + "Resolution"] = (int)Resolution;
                 values[Prefix + "TimingMode"] = (int)TimingMode;
-                values[Prefix + "TargetFps"] = ClampInt(TargetFps, 1, 30);
-                values[Prefix + "BitrateMbps"] = ClampInt(BitrateMbps, 1, 25);
+                values[Prefix + "TargetFps"] = ClampInt(TargetFps, 1, 60);
+                values[Prefix + "BitrateMbps"] = ClampInt(BitrateMbps, 1, 35);
                 values[Prefix + "SpeedMultiplier"] = ClampDouble(SpeedMultiplier, 0.25, 8.0);
 
                 values[Prefix + "RecordMicrophone"] = RecordMicrophone;
@@ -202,24 +220,37 @@ namespace LumiaRecPro.Models
 
             switch (presetKey.ToLowerInvariant())
             {
+                case "hd60":
                 case "standard":
                     Resolution = ResolutionPreset.Hd720p;
                     TimingMode = TimingMode.RealTimeSync;
-                    TargetFps = 15;
-                    BitrateMbps = 8;
+                    TargetFps = 60;
+                    BitrateMbps = 12;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.SequentialSafe;
+                    CaptureMode = CaptureEngineMode.NativeGpuH264;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
 
+                case "fhd60":
                 case "prohd":
                     Resolution = ResolutionPreset.FullHd1080p;
                     TimingMode = TimingMode.RealTimeSync;
-                    TargetFps = 24;
-                    BitrateMbps = 14;
+                    TargetFps = 60;
+                    BitrateMbps = 20;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.TurboParallel;
+                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    FrameDelaySeconds = 0;
+                    RecordMicrophone = true;
+                    break;
+
+                case "fhd30":
+                    Resolution = ResolutionPreset.FullHd1080p;
+                    TimingMode = TimingMode.RealTimeSync;
+                    TargetFps = 30;
+                    BitrateMbps = 12;
+                    SpeedMultiplier = 1.0;
+                    CaptureMode = CaptureEngineMode.NativeGpuH264;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -227,21 +258,22 @@ namespace LumiaRecPro.Models
                 case "timelapse":
                     Resolution = ResolutionPreset.Hd720p;
                     TimingMode = TimingMode.FixedFps;
-                    TargetFps = 12;
-                    BitrateMbps = 6;
+                    TargetFps = 30;
+                    BitrateMbps = 8;
                     SpeedMultiplier = 2.0;
-                    CaptureMode = CaptureEngineMode.SequentialSafe;
-                    FrameDelaySeconds = 1;
+                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    FrameDelaySeconds = 0;
                     RecordMicrophone = false;
                     break;
 
+                case "lite480":
                 case "lite":
                     Resolution = ResolutionPreset.Sd480p;
                     TimingMode = TimingMode.RealTimeSync;
-                    TargetFps = 10;
-                    BitrateMbps = 4;
+                    TargetFps = 30;
+                    BitrateMbps = 5;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.SequentialSafe;
+                    CaptureMode = CaptureEngineMode.NativeGpuH264;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -260,6 +292,8 @@ namespace LumiaRecPro.Models
                     return "720p";
                 case ResolutionPreset.Sd480p:
                     return "480p";
+                case ResolutionPreset.Compact360p:
+                    return "360p";
                 default:
                     return "720p";
             }
@@ -268,13 +302,23 @@ namespace LumiaRecPro.Models
         public string GetSummaryText()
         {
             string res = GetResolutionLabel();
-            string timing = TimingMode == TimingMode.RealTimeSync ? "Авто-синхр" : string.Format(CultureInfo.InvariantCulture, "{0} FPS", TargetFps);
+            string engine = CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Legacy";
+            string fpsText = string.Format(CultureInfo.InvariantCulture, "{0} FPS", TargetFps);
             string speed = Math.Abs(SpeedMultiplier - 1.0) < 0.01
                 ? string.Empty
                 : string.Format(CultureInfo.InvariantCulture, " • {0:0.##}x", SpeedMultiplier);
-            string engine = CaptureMode == CaptureEngineMode.TurboParallel ? " • Турбо" : string.Empty;
-            string mic = RecordMicrophone ? " • Мик" : " • Без звука";
-            return string.Format(CultureInfo.InvariantCulture, "{0} • {1} • {2} Мбит/с{3}{4}{5}", res, timing, BitrateMbps, speed, engine, mic);
+            string mic = (RecordMicrophone && Math.Abs(SpeedMultiplier - 1.0) < 0.01)
+                ? " • Мик"
+                : " • Без звука";
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0} • {1} • {2} Мбит/с • {3}{4}{5}",
+                res,
+                fpsText,
+                BitrateMbps,
+                engine,
+                speed,
+                mic);
         }
 
         private static int GetInt(Windows.Foundation.Collections.IPropertySet values, string key, int fallback)

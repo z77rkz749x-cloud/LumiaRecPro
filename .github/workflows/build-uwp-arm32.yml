@@ -54,6 +54,151 @@ jobs:
           Write-Host "Selected UWP_SDK_VER=$chosen"
           "UWP_SDK_VER=$chosen" | Out-File -FilePath $env:GITHUB_ENV -Append
 
+      - name: Prepare signing certificate (shared for Engine + Appx)
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.APPX_SIGN_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.APPX_SIGN_PFX_PASSWORD }}
+        run: |
+          $artDir = Join-Path $PWD "artifact"
+          New-Item -ItemType Directory -Force -Path $artDir | Out-Null
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
+          $cerPath = Join-Path $artDir "LumiaRecPro.cer"
+
+          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$($env:UWP_SDK_VER)\x64\signtool.exe"
+          if (-not (Test-Path $signtool)) {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool -or -not (Test-Path $signtool)) {
+            Write-Error "signtool.exe not found under Windows Kits\10\bin"
+            exit 1
+          }
+          Write-Host "Using signtool: $signtool"
+          "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $passToUse = $env:PFX_PASS
+          if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+            Write-Host "Using repository signing secret certificate."
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:PFX_B64.Trim()))
+            $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $passToUse)
+            [System.IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
+            $cert.Dispose()
+          }
+          else {
+            Write-Host "Generating self-signed certificate (CN=LumiaRecPro)."
+            $passToUse = [System.Guid]::NewGuid().ToString("N")
+            $secPass = ConvertTo-SecureString -String $passToUse -Force -AsPlainText
+            $created = New-SelfSignedCertificate `
+              -Type Custom `
+              -Subject "CN=LumiaRecPro" `
+              -KeyUsage DigitalSignature `
+              -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
+              -KeyAlgorithm RSA `
+              -KeyLength 2048 `
+              -HashAlgorithm SHA256 `
+              -NotAfter (Get-Date).AddYears(10) `
+              -CertStoreLocation "Cert:\CurrentUser\My"
+            Export-PfxCertificate -Cert $created -FilePath $pfxPath -Password $secPass | Out-Null
+            Export-Certificate -Cert $created -FilePath $cerPath | Out-Null
+            Remove-Item -Path $created.PSPath -Force -ErrorAction SilentlyContinue
+          }
+          [System.IO.File]::WriteAllText($passFile, $passToUse)
+
+      - name: Build Native ARM32 Hardware Capture Engine (LumiaCaptureEngine.exe)
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM -property installationPath`) do set "VS_PATH=%%i"
+          if not defined VS_PATH (
+            for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS_PATH=%%i"
+          )
+          if not defined VS_PATH (
+            echo Visual Studio installation not found!
+            exit /b 1
+          )
+          echo Using VS_PATH=%VS_PATH%
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm %UWP_SDK_VER%
+          if %errorlevel% neq 0 exit /b %errorlevel%
+          if not exist "LumiaRecPro\Assets\Engine" mkdir "LumiaRecPro\Assets\Engine"
+          cl /nologo /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 NativeCaptureEngine\LumiaCaptureEngine.cpp /Fe:LumiaRecPro\Assets\Engine\LumiaCaptureEngine.exe /Fo:"%RUNNER_TEMP%\LumiaCaptureEngine.obj" /link /SUBSYSTEM:CONSOLE,10.00 /MACHINE:ARM /OPT:REF /OPT:ICF /NODEFAULTLIB:kernel32.lib /NODEFAULTLIB:advapi32.lib /NODEFAULTLIB:user32.lib /NODEFAULTLIB:gdi32.lib /NODEFAULTLIB:ole32.lib /NODEFAULTLIB:oleaut32.lib /NODEFAULTLIB:shell32.lib OneCoreUAP.lib mfuuid.lib
+          if %errorlevel% neq 0 exit /b %errorlevel%
+
+      - name: Verify Native Engine PE imports (ARM32 + OneCore 10240 safe)
+        shell: bash
+        run: |
+          python - << 'PY'
+          import os, struct, sys
+
+          path = os.path.join("LumiaRecPro", "Assets", "Engine", "LumiaCaptureEngine.exe")
+          assert os.path.isfile(path), f"Missing {path}"
+          data = open(path, "rb").read()
+          e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+          assert data[e_lfanew:e_lfanew+4] == b"PE\x00\x00"
+          machine, num_sec = struct.unpack_from("<HH", data, e_lfanew + 4)
+          opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+          opt_off = e_lfanew + 24
+          magic = struct.unpack_from("<H", data, opt_off)[0]
+          subsys = struct.unpack_from("<H", data, opt_off + 68)[0]
+          print(f"LumiaCaptureEngine.exe size={len(data)} machine=0x{machine:04X} subsys={subsys}")
+          assert machine == 0x01C4, f"Expected ARM32 machine 0x01C4, got 0x{machine:04X}"
+          assert subsys == 3, f"Expected Console subsystem 3, got {subsys}"
+
+          sec_off = opt_off + opt_size
+          sections = []
+          for i in range(num_sec):
+              s = sec_off + i * 40
+              vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+              sections.append((vaddr, max(vsize, rsize), rptr))
+
+          def rva_to_off(rva):
+              for vaddr, vsz, rptr in sections:
+                  if vaddr <= rva < vaddr + vsz:
+                      return rptr + (rva - vaddr)
+              return None
+
+          def read_cstr(off):
+              if off is None or off >= len(data): return ""
+              end = data.find(b"\x00", off)
+              return data[off:end].decode("ascii", "replace") if end >= 0 else ""
+
+          dd_base = opt_off + (96 if magic == 0x10B else 112)
+          imp_rva, _ = struct.unpack_from("<II", data, dd_base + 8)
+          off = rva_to_off(imp_rva)
+          forbidden = {
+              "kernel32.dll", "user32.dll", "gdi32.dll", "shell32.dll",
+              "advapi32.dll", "ole32.dll", "oleaut32.dll",
+              "vcruntime140.dll", "msvcp140.dll", "ucrtbase.dll"
+          }
+          imported_dlls = []
+          while off:
+              ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, off)
+              off += 20
+              if ilt_rva == 0 and name_rva == 0:
+                  break
+              dll = read_cstr(rva_to_off(name_rva))
+              imported_dlls.append(dll)
+              print(f"  Import DLL: {dll}")
+              if dll.lower() in forbidden:
+                  print(f"ERROR: Forbidden desktop DLL imported: {dll}", file=sys.stderr)
+                  sys.exit(1)
+
+          assert len(imported_dlls) > 0, "Empty import table!"
+          print("Native Engine OneCore ARM32 PE check PASSED!")
+          PY
+
+      - name: Sign Native Engine (LumiaCaptureEngine.exe)
+        shell: pwsh
+        run: |
+          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
+          $passToUse = [System.IO.File]::ReadAllText($passFile)
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse "LumiaRecPro\Assets\Engine\LumiaCaptureEngine.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Restore UWP NuGet packages (ARM Release)
         shell: cmd
         run: >
@@ -84,9 +229,6 @@ jobs:
 
       - name: Package, Sign, and Bundle ARM32 .appx + Dependencies
         shell: pwsh
-        env:
-          PFX_B64: ${{ secrets.APPX_SIGN_PFX_BASE64 }}
-          PFX_PASS: ${{ secrets.APPX_SIGN_PFX_PASSWORD }}
         run: |
           Add-Type -AssemblyName System.IO.Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -104,7 +246,7 @@ jobs:
           $depsOut = Join-Path $artDir "Dependencies\ARM"
           New-Item -ItemType Directory -Force -Path $artDir, $depsOut | Out-Null
 
-          $dest = Join-Path $artDir "LumiaRecPro_1.0.2.0_ARM32_signed.appx"
+          $dest = Join-Path $artDir "LumiaRecPro_1.0.3.0_ARM32_signed.appx"
           Copy-Item $pkg.FullName $dest -Force
 
           $depFiles = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
@@ -141,59 +283,17 @@ jobs:
           }
 
           $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
           $cerPath = Join-Path $artDir "LumiaRecPro.cer"
-          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$($env:UWP_SDK_VER)\x64\signtool.exe"
-          if (-not (Test-Path $signtool)) {
-            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
-              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $signtool -or -not (Test-Path $signtool)) {
-            Write-Error "signtool.exe not found under Windows Kits\10\bin"
-            exit 1
-          }
-          Write-Host "Using signtool: $signtool"
+          $passToUse = [System.IO.File]::ReadAllText($passFile)
 
-          try {
-            $passToUse = $env:PFX_PASS
-            if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
-              Write-Host "Using repository signing secret certificate."
-              [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String($env:PFX_B64.Trim()))
-              $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $passToUse)
-              [System.IO.File]::WriteAllBytes($cerPath, $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert))
-              $cert.Dispose()
-            }
-            else {
-              Write-Host "Generating self-signed certificate (CN=LumiaRecPro)."
-              $passToUse = [System.Guid]::NewGuid().ToString("N")
-              $secPass = ConvertTo-SecureString -String $passToUse -Force -AsPlainText
-              $created = New-SelfSignedCertificate `
-                -Type Custom `
-                -Subject "CN=LumiaRecPro" `
-                -KeyUsage DigitalSignature `
-                -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}") `
-                -KeyAlgorithm RSA `
-                -KeyLength 2048 `
-                -HashAlgorithm SHA256 `
-                -NotAfter (Get-Date).AddYears(10) `
-                -CertStoreLocation "Cert:\CurrentUser\My"
-              Export-PfxCertificate -Cert $created -FilePath $pfxPath -Password $secPass | Out-Null
-              Export-Certificate -Cert $created -FilePath $cerPath | Out-Null
-              Remove-Item -Path $created.PSPath -Force -ErrorAction SilentlyContinue
-            }
-
-            & $signtool sign /fd SHA256 /f $pfxPath /p $passToUse $dest
-            if ($LASTEXITCODE -ne 0) {
-              Write-Error "signtool exited with code $LASTEXITCODE"
-              exit $LASTEXITCODE
-            }
-          }
-          finally {
-            Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $dest
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "signtool exited with code $LASTEXITCODE"
+            exit $LASTEXITCODE
           }
 
-          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.2.0_ARM32_Full.zip"
+          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.3.0_ARM32_Full.zip"
           $bundleStage = Join-Path $env:RUNNER_TEMP "LumiaRecPro_Full"
           New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
           Copy-Item $dest, $cerPath $bundleStage -Force
@@ -202,11 +302,18 @@ jobs:
           }
           [System.IO.Compression.ZipFile]::CreateFromDirectory($bundleStage, $fullBundleZip)
 
-      - name: Verify signature, compiled XBF, and 10240 AppxManifest inside .appx
+      - name: Cleanup signing temp secrets
+        if: always()
+        shell: pwsh
+        run: |
+          Remove-Item -Path (Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx") -Force -ErrorAction SilentlyContinue
+          Remove-Item -Path (Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass") -Force -ErrorAction SilentlyContinue
+
+      - name: Verify signature, compiled XBF, engine, and 10240 AppxManifest inside .appx
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $dest = Join-Path "artifact" "LumiaRecPro_1.0.2.0_ARM32_signed.appx"
+          $dest = Join-Path "artifact" "LumiaRecPro_1.0.3.0_ARM32_signed.appx"
           if (-not (Test-Path $dest)) {
             Write-Error "Signed package missing: $dest"
             exit 1
@@ -246,6 +353,13 @@ jobs:
               Write-Error "Expected at least 2 compiled .xbf files (App.xbf, MainPage.xbf)!"
               exit 1
             }
+
+            $engineEntry = $entries | Where-Object { $_.FullName -eq "Assets/Engine/LumiaCaptureEngine.exe" } | Select-Object -First 1
+            if (-not $engineEntry -or $engineEntry.Length -lt 30000) {
+              Write-Error "Assets/Engine/LumiaCaptureEngine.exe missing or too small inside .appx!"
+              exit 1
+            }
+            Write-Host "Verified bundled Native Engine: $($engineEntry.FullName) ($($engineEntry.Length) bytes)"
 
             $manifestEntry = $entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
             if (-not $manifestEntry) {

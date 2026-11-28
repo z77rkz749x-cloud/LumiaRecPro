@@ -137,6 +137,7 @@
     <Content Include="Assets\Square71x71Logo.png" />
     <Content Include="Assets\StoreLogo.png" />
     <Content Include="Assets\Wide310x150Logo.png" />
+    <Content Include="Assets\Engine\LumiaCaptureEngine.exe" Condition="Exists('Assets\Engine\LumiaCaptureEngine.exe')" />
     <Content Include="Properties\Default.rd.xml" />
   </ItemGroup>
   <ItemGroup>

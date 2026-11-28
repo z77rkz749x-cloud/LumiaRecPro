@@ -80,7 +80,9 @@ namespace LumiaRecPro.Services
                         Width = vid.Width,
                         Height = vid.Height,
                         ResolutionText = (vid.Width > 0 && vid.Height > 0)
-                            ? string.Format(CultureInfo.InvariantCulture, "{0}x{1}", vid.Width, vid.Height)
+                            ? (vid.Bitrate > 500000
+                                ? string.Format(CultureInfo.InvariantCulture, "{0}x{1} • {2:0.#} Мбит/с", vid.Width, vid.Height, vid.Bitrate / 1000000.0)
+                                : string.Format(CultureInfo.InvariantCulture, "{0}x{1}", vid.Width, vid.Height))
                             : "MP4",
                         SizeBytes = basic.Size,
                         SizeText = FormatSize(basic.Size),

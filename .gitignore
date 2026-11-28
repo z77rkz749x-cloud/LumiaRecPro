@@ -5,6 +5,7 @@ AppPackages/
 BundleArtifacts/
 artifact/
 dist/
+LumiaRecPro/Assets/Engine/*.exe
 out_*/
 .vs/
 *.user

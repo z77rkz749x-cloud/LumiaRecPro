@@ -29,6 +29,7 @@ namespace LumiaRecPro
         private RecordingItem _selectedRecording;
         private IRandomAccessStream _previewStream;
         private CancellationTokenSource _trimCts;
+        private DispatcherTimer _saveDebounceTimer;
         private bool _isUiSyncing = true;
         private bool _isDiagnosticsRunning;
         private bool _isTrimming;
@@ -43,6 +44,10 @@ namespace LumiaRecPro
 
             try
             {
+                _saveDebounceTimer = new DispatcherTimer();
+                _saveDebounceTimer.Interval = TimeSpan.FromMilliseconds(220);
+                _saveDebounceTimer.Tick += SaveDebounceTimer_Tick;
+
                 _session.Initialize(CuePlayerElement, Dispatcher);
 
                 _session.TelemetryUpdated += Session_TelemetryUpdated;
@@ -181,10 +186,13 @@ namespace LumiaRecPro
             int count = await _session.GetPendingRecoveryFrameCountAsync();
             if (count > 0)
             {
-                RecoveryText.Text = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Найдено {0} несохранённых кадров от прошлой сессии. Собрать из них MP4?",
-                    count);
+                bool isNativeVideo = await _session.HasPendingNativeVideoAsync();
+                RecoveryText.Text = isNativeVideo
+                    ? "Найдено несохранённое MP4-видео от прошлой сессии. Сохранить в Галерею?"
+                    : string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Найдено {0} несохранённых кадров от прошлой сессии. Собрать из них MP4?",
+                        count);
                 RecoveryBanner.Visibility = Visibility.Visible;
             }
             else
@@ -199,14 +207,12 @@ namespace LumiaRecPro
             try
             {
                 ProfileSummaryText.Text = _settings.GetSummaryText();
-                TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
-                TelemetryAudioText.Foreground = new SolidColorBrush(
-                    _settings.RecordMicrophone
-                        ? Color.FromArgb(255, 0, 230, 118)
-                        : Color.FromArgb(255, 142, 155, 181));
+                UpdateIdleTelemetryAudioCell();
 
                 QuickMicToggle.IsOn = _settings.RecordMicrophone;
                 QuickToastToggle.IsOn = _settings.ShowNotifications;
+                SelectComboByTag(QuickResolutionCombo, ((int)_settings.Resolution).ToString(CultureInfo.InvariantCulture));
+                SelectComboByTag(QuickFpsCombo, _settings.TargetFps.ToString(CultureInfo.InvariantCulture), false);
                 SelectComboByTag(QuickCountdownCombo, _settings.CountdownSeconds.ToString(CultureInfo.InvariantCulture));
                 SelectComboByTag(QuickEngineCombo, ((int)_settings.CaptureMode).ToString(CultureInfo.InvariantCulture));
 
@@ -242,7 +248,7 @@ namespace LumiaRecPro
             }
         }
 
-        private static void SelectComboByTag(ComboBox combo, string tagValue)
+        private static void SelectComboByTag(ComboBox combo, string tagValue, bool allowFallback = true)
         {
             if (combo == null || combo.Items == null)
             {
@@ -259,9 +265,16 @@ namespace LumiaRecPro
                 }
             }
 
-            if (combo.Items.Count > 0 && combo.SelectedIndex < 0)
+            if (allowFallback)
             {
-                combo.SelectedIndex = 0;
+                if (combo.Items.Count > 0 && combo.SelectedIndex < 0)
+                {
+                    combo.SelectedIndex = 0;
+                }
+            }
+            else
+            {
+                combo.SelectedIndex = -1;
             }
         }
 
@@ -279,15 +292,66 @@ namespace LumiaRecPro
             return fallback;
         }
 
+        private void UpdateIdleTelemetryAudioCell()
+        {
+            if (TelemetryCell4Label != null)
+            {
+                TelemetryCell4Label.Text = "МИКРОФОН";
+            }
+            if (TelemetryAudioText != null && _settings != null)
+            {
+                TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
+                TelemetryAudioText.Foreground = new SolidColorBrush(
+                    _settings.RecordMicrophone
+                        ? Color.FromArgb(255, 0, 230, 118)
+                        : Color.FromArgb(255, 142, 155, 181));
+            }
+        }
+
         private void ApplySettingsAndSave()
         {
+            if (_saveDebounceTimer != null)
+            {
+                _saveDebounceTimer.Stop();
+            }
             _settings.Save();
-            ProfileSummaryText.Text = _settings.GetSummaryText();
-            TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
-            TelemetryAudioText.Foreground = new SolidColorBrush(
-                _settings.RecordMicrophone
-                    ? Color.FromArgb(255, 0, 230, 118)
-                    : Color.FromArgb(255, 142, 155, 181));
+            if (ProfileSummaryText != null)
+            {
+                ProfileSummaryText.Text = _settings.GetSummaryText();
+            }
+            if (_session.State != RecorderState.Recording)
+            {
+                UpdateIdleTelemetryAudioCell();
+            }
+        }
+
+        private void ApplySettingsDebounced()
+        {
+            if (ProfileSummaryText != null)
+            {
+                ProfileSummaryText.Text = _settings.GetSummaryText();
+            }
+            if (_saveDebounceTimer != null)
+            {
+                _saveDebounceTimer.Stop();
+                _saveDebounceTimer.Start();
+            }
+            else
+            {
+                _settings.Save();
+            }
+        }
+
+        private void SaveDebounceTimer_Tick(object sender, object e)
+        {
+            if (_saveDebounceTimer != null)
+            {
+                _saveDebounceTimer.Stop();
+            }
+            if (_settings != null)
+            {
+                _settings.Save();
+            }
         }
 
         // --- Session Events ---
@@ -325,7 +389,21 @@ namespace LumiaRecPro
                 TelemetryFramesText.Text = t.FrameCount.ToString(CultureInfo.InvariantCulture);
                 TelemetryFpsText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}", t.EffectiveFps);
                 TelemetryBufferText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0} МБ", t.BufferMegabytes);
-                TelemetryAudioText.Text = t.IsAudioRecording ? "Запись" : (_settings.RecordMicrophone ? "Недост." : "Выкл");
+
+                if (!string.IsNullOrEmpty(t.ActiveResolutionText))
+                {
+                    TelemetryCell4Label.Text = t.IsAudioRecording ? "ПОТОК + МИК" : "ПОТОК";
+                    TelemetryAudioText.Text = string.IsNullOrEmpty(t.EngineTierText)
+                        ? t.ActiveResolutionText
+                        : string.Format(CultureInfo.InvariantCulture, "{0} {1}", t.ActiveResolutionText, t.EngineTierText);
+                    TelemetryAudioText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                }
+                else
+                {
+                    TelemetryCell4Label.Text = "МИКРОФОН";
+                    TelemetryAudioText.Text = t.IsAudioRecording ? "Запись" : (_settings.RecordMicrophone ? "Недост." : "Выкл");
+                }
+
                 RecorderHintText.Text = t.StatusMessage ?? "Идёт запись экрана...";
                 EncodingProgressCard.Visibility = Visibility.Collapsed;
             }
@@ -348,7 +426,9 @@ namespace LumiaRecPro
                 EncodingProgressCard.Visibility = Visibility.Visible;
                 EncodingProgressBar.Value = t.EncodingProgress;
                 EncodingPercentText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0}%", t.EncodingProgress);
-                EncodingStageText.Text = t.EncodingProgress < 35.0 ? "Подготовка кадров..." : "Рендеринг H.264 MP4...";
+                EncodingStageText.Text = !string.IsNullOrEmpty(t.StatusMessage)
+                    ? t.StatusMessage
+                    : (t.EncodingProgress < 35.0 ? "Подготовка кадров..." : "Рендеринг H.264 MP4...");
                 RecorderHintText.Text = t.StatusMessage ?? "Идёт сборка видео...";
             }
             else
@@ -362,7 +442,7 @@ namespace LumiaRecPro
                 EncodingProgressCard.Visibility = Visibility.Collapsed;
                 StateBadgeText.Text = "ГОТОВ";
                 StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
-                TelemetryAudioText.Text = _settings.RecordMicrophone ? "Вкл" : "Выкл";
+                UpdateIdleTelemetryAudioCell();
                 if (!string.IsNullOrEmpty(t.StatusMessage))
                 {
                     RecorderHintText.Text = t.StatusMessage;
@@ -492,6 +572,35 @@ namespace LumiaRecPro
             ApplySettingsAndSave();
         }
 
+        private void QuickResolutionCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUiSyncing || _settings == null || QuickResolutionCombo == null) return;
+            int val;
+            if (int.TryParse(GetComboTag(QuickResolutionCombo, "2"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+            {
+                _settings.Resolution = (ResolutionPreset)val;
+                _isUiSyncing = true;
+                SelectComboByTag(SetResolutionCombo, val.ToString(CultureInfo.InvariantCulture));
+                _isUiSyncing = false;
+                ApplySettingsAndSave();
+            }
+        }
+
+        private void QuickFpsCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        {
+            if (_isUiSyncing || _settings == null || QuickFpsCombo == null) return;
+            int val;
+            if (int.TryParse(GetComboTag(QuickFpsCombo, "60"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
+            {
+                _settings.TargetFps = val;
+                _isUiSyncing = true;
+                if (SetFpsSlider != null) SetFpsSlider.Value = val;
+                if (SetFpsValueText != null) SetFpsValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} FPS", val);
+                _isUiSyncing = false;
+                ApplySettingsAndSave();
+            }
+        }
+
         private void QuickCountdownCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
             if (_isUiSyncing || _settings == null || QuickCountdownCombo == null) return;
@@ -546,6 +655,9 @@ namespace LumiaRecPro
             if (SetResolutionCombo != null && int.TryParse(GetComboTag(SetResolutionCombo, "2"), NumberStyles.Integer, CultureInfo.InvariantCulture, out resVal))
             {
                 _settings.Resolution = (ResolutionPreset)resVal;
+                _isUiSyncing = true;
+                SelectComboByTag(QuickResolutionCombo, resVal.ToString(CultureInfo.InvariantCulture));
+                _isUiSyncing = false;
             }
 
             int timingVal;
@@ -587,6 +699,10 @@ namespace LumiaRecPro
             _settings.TargetFps = (int)Math.Round(SetFpsSlider.Value);
             SetFpsValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} FPS", _settings.TargetFps);
 
+            _isUiSyncing = true;
+            SelectComboByTag(QuickFpsCombo, _settings.TargetFps.ToString(CultureInfo.InvariantCulture), false);
+            _isUiSyncing = false;
+
             _settings.BitrateMbps = (int)Math.Round(SetBitrateSlider.Value);
             SetBitrateValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} Мбит/с", _settings.BitrateMbps);
 
@@ -596,7 +712,7 @@ namespace LumiaRecPro
             _settings.FrameDelaySeconds = (int)Math.Round(SetFrameDelaySlider.Value);
             SetFrameDelayText.Text = string.Format(CultureInfo.InvariantCulture, "{0} сек", _settings.FrameDelaySeconds);
 
-            ApplySettingsAndSave();
+            ApplySettingsDebounced();
         }
 
         private void SettingsToggle_Toggled(object sender, RoutedEventArgs e)
@@ -1031,10 +1147,19 @@ namespace LumiaRecPro
                 DiagScreenCapText.Foreground = new SolidColorBrush(
                     res.ScreenCaptureFound
                         ? Color.FromArgb(255, 0, 230, 118)
-                        : Color.FromArgb(255, 229, 57, 53));
+                        : Color.FromArgb(255, 255, 179, 0));
+
+                if (DiagEngineText != null)
+                {
+                    DiagEngineText.Text = res.NativeEngineBundled ? "Встроен" : "Отсутствует";
+                    DiagEngineText.Foreground = new SolidColorBrush(
+                        res.NativeEngineBundled
+                            ? Color.FromArgb(255, 0, 230, 118)
+                            : Color.FromArgb(255, 229, 57, 53));
+                }
 
                 DiagDetailsText.Text = res.Details;
-                _isCmdReady = res.TelnetConnected && res.ScreenCaptureFound;
+                _isCmdReady = res.TelnetConnected && (res.NativeEngineBundled || res.ScreenCaptureFound);
                 CmdSetupBanner.Visibility = _isCmdReady ? Visibility.Collapsed : Visibility.Visible;
 
                 if (_isCmdReady)
@@ -1044,10 +1169,10 @@ namespace LumiaRecPro
                 }
                 else
                 {
-                    if (res.TelnetConnected && !res.ScreenCaptureFound)
+                    if (res.TelnetConnected && !res.NativeEngineBundled && !res.ScreenCaptureFound)
                     {
-                        CmdBannerTitleText.Text = "НЕ НАЙДЕН SCREENCAPTURE.EXE";
-                        CmdBannerBodyText.Text = "Telnet подключился к CMD Injector, но ScreenCapture.exe не найден. Проверь установку CMD Injector или путь во вкладке CMD.";
+                        CmdBannerTitleText.Text = "ДВИЖОК ЗАХВАТА НЕ НАЙДЕН";
+                        CmdBannerBodyText.Text = "Telnet подключился к CMD Injector, но не найдены ни LumiaCaptureEngine.exe, ни ScreenCapture.exe.";
                     }
                     else
                     {

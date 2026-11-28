@@ -23,6 +23,8 @@ namespace LumiaRecPro.Models
         public bool IsBackgroundActive { get; set; }
         public int CountdownRemaining { get; set; }
         public double EncodingProgress { get; set; }
+        public string ActiveResolutionText { get; set; }
+        public string EngineTierText { get; set; }
         public string StatusMessage { get; set; }
     }
 
@@ -30,6 +32,7 @@ namespace LumiaRecPro.Models
     {
         public bool TelnetConnected { get; set; }
         public bool ScreenCaptureFound { get; set; }
+        public bool NativeEngineBundled { get; set; }
         public string ResolvedHost { get; set; }
         public int ResolvedPort { get; set; }
         public string ResolvedScreenCapturePath { get; set; }

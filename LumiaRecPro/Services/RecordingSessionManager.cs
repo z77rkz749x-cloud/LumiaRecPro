@@ -6,6 +6,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LumiaRecPro.Models;
+using Windows.ApplicationModel;
 using Windows.ApplicationModel.ExtendedExecution;
 using Windows.Storage;
 using Windows.System.Display;
@@ -18,7 +19,15 @@ namespace LumiaRecPro.Services
     public sealed class RecordingSessionManager
     {
         public const string SessionFolderName = "CaptureSession";
+        private const string NativeEngineFileName = "LumiaCaptureEngine.exe";
+        private const string RawVideoFileName = "raw_video.mp4";
+        private const string FinalMuxedFileName = "final_muxed.mp4";
+        private const string EngineStatusFileName = "engine_status.txt";
+        private const string EngineLogFileName = "engine_log.txt";
+        private const string MuxLogFileName = "mux_log.txt";
+        private const string MuxDoneFileName = "mux_done.flag";
         private const int MaxCaptureFrames = 5000;
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
         public static readonly RecordingSessionManager Instance = new RecordingSessionManager();
 
@@ -42,9 +51,19 @@ namespace LumiaRecPro.Services
         private DateTime _recordStartUtc;
         private bool _autoStopTriggered;
         private bool _isStopping;
+        private bool _isNativeEngineSession;
+
+        // Legacy frame counting cache
         private readonly HashSet<string> _countedFrameNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private ulong _cachedFrameBytes;
         private int _telemetryTickCount;
+
+        // Native GPU engine live telemetry cache
+        private int _cachedNativeFrames;
+        private double _cachedNativeFps;
+        private double _cachedNativeMb;
+        private string _cachedNativeResText = string.Empty;
+        private string _cachedNativeTierText = string.Empty;
 
         public event EventHandler<CaptureTelemetry> TelemetryUpdated;
         public event EventHandler<StorageFile> RecordingCompleted;
@@ -87,6 +106,75 @@ namespace LumiaRecPro.Services
             }
         }
 
+        public async Task<string> EnsureNativeEngineDeployedAsync()
+        {
+            try
+            {
+                IStorageItem assetsItem = await Package.Current.InstalledLocation.TryGetItemAsync("Assets");
+                var assetsFolder = assetsItem as StorageFolder;
+                if (assetsFolder == null) return null;
+
+                IStorageItem engineDirItem = await assetsFolder.TryGetItemAsync("Engine");
+                var engineDir = engineDirItem as StorageFolder;
+                if (engineDir == null) return null;
+
+                IStorageItem srcItem = await engineDir.TryGetItemAsync(NativeEngineFileName);
+                var srcFile = srcItem as StorageFile;
+                if (srcFile == null) return null;
+
+                var srcProps = await srcFile.GetBasicPropertiesAsync();
+                StorageFolder localFolder = ApplicationData.Current.LocalFolder;
+                IStorageItem existingItem = await localFolder.TryGetItemAsync(NativeEngineFileName);
+                var existingFile = existingItem as StorageFile;
+                if (existingFile != null)
+                {
+                    var dstProps = await existingFile.GetBasicPropertiesAsync();
+                    if (dstProps.Size == srcProps.Size && dstProps.Size > 0)
+                    {
+                        return existingFile.Path;
+                    }
+                }
+
+                StorageFile copied = await srcFile.CopyAsync(localFolder, NativeEngineFileName, NameCollisionOption.ReplaceExisting);
+                AppLogger.Info("Движок LumiaCaptureEngine.exe развёрнут (" + srcProps.Size + " Б).");
+                return copied.Path;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка развёртывания LumiaCaptureEngine.exe", ex);
+                return null;
+            }
+        }
+
+        public async Task<bool> HasPendingNativeVideoAsync()
+        {
+            try
+            {
+                IStorageItem item = await ApplicationData.Current.LocalFolder.TryGetItemAsync(SessionFolderName);
+                var folder = item as StorageFolder;
+                if (folder == null) return false;
+
+                IStorageItem vidItem = await folder.TryGetItemAsync(FinalMuxedFileName);
+                if (vidItem is StorageFile)
+                {
+                    var p = await ((StorageFile)vidItem).GetBasicPropertiesAsync();
+                    if (p.Size > 4096) return true;
+                }
+
+                IStorageItem rawItem = await folder.TryGetItemAsync(RawVideoFileName);
+                if (rawItem is StorageFile)
+                {
+                    var p = await ((StorageFile)rawItem).GetBasicPropertiesAsync();
+                    if (p.Size > 4096) return true;
+                }
+            }
+            catch
+            {
+                // Ignore recovery probe error.
+            }
+            return false;
+        }
+
         public async Task<int> GetPendingRecoveryFrameCountAsync()
         {
             if (_state != RecorderState.Idle)
@@ -101,6 +189,11 @@ namespace LumiaRecPro.Services
                 if (folder == null)
                 {
                     return 0;
+                }
+
+                if (await HasPendingNativeVideoAsync())
+                {
+                    return 1;
                 }
 
                 IReadOnlyList<StorageFile> files = await folder.GetFilesAsync();
@@ -131,12 +224,12 @@ namespace LumiaRecPro.Services
                 if (folder != null)
                 {
                     await folder.DeleteAsync(StorageDeleteOption.PermanentDelete);
-                    AppLogger.Info("Временный буфер кадров очищен.");
+                    AppLogger.Info("Временный буфер сессии очищен.");
                 }
             }
             catch (Exception ex)
             {
-                AppLogger.Error("Ошибка при очистке буфера кадров", ex);
+                AppLogger.Error("Ошибка при очистке буфера сессии", ex);
             }
         }
 
@@ -156,6 +249,52 @@ namespace LumiaRecPro.Services
 
             _activeSettings = settings != null ? settings.Clone() : RecorderSettings.Load();
             _sessionFolder = folder;
+
+            StorageFile candidateMp4 = await FindValidMp4InFolderAsync(folder, FinalMuxedFileName);
+            if (candidateMp4 == null)
+            {
+                candidateMp4 = await FindValidMp4InFolderAsync(folder, RawVideoFileName);
+            }
+
+            if (candidateMp4 != null)
+            {
+                _state = RecorderState.Encoding;
+                try
+                {
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Encoding,
+                        EncodingProgress = 65.0,
+                        StatusMessage = "Восстановление видео в Галерею..."
+                    });
+
+                    StorageFolder videosFolder = await _library.GetOrCreateVideosFolderAsync();
+                    StorageFile saved = await _encoder.SaveReadyMp4Async(candidateMp4, videosFolder);
+                    if (_activeSettings == null || _activeSettings.AutoCleanupTempFrames)
+                    {
+                        await DiscardPendingSessionAsync();
+                    }
+
+                    BasicPropertiesInfo(saved, TimeSpan.Zero);
+                    var completedHandler = RecordingCompleted;
+                    if (completedHandler != null)
+                    {
+                        await DispatchAsync(() => completedHandler(this, saved));
+                    }
+                    return saved;
+                }
+                catch (Exception ex)
+                {
+                    AppLogger.Error("Ошибка восстановления MP4", ex);
+                    EmitError("Не удалось восстановить видео: " + ex.Message);
+                    return null;
+                }
+                finally
+                {
+                    _state = RecorderState.Idle;
+                    EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
+                }
+            }
 
             StorageFile audioFile = null;
             IStorageItem audioItem = await folder.TryGetItemAsync("mic_audio.m4a");
@@ -206,8 +345,13 @@ namespace LumiaRecPro.Services
             _countedFrameNames.Clear();
             _cachedFrameBytes = 0;
             _telemetryTickCount = 0;
+            _cachedNativeFrames = 0;
+            _cachedNativeFps = 0;
+            _cachedNativeMb = 0;
+            _cachedNativeResText = _activeSettings.GetResolutionLabel();
+            _cachedNativeTierText = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Legacy";
 
-            // Step 1: Verify CMD Injector & ScreenCapture.exe before starting countdown.
+            // Step 1: Verify CMD Injector connectivity.
             DiagnosticResult diag = await _telnet.TestAndDiagnoseAsync(
                 _activeSettings.TelnetHost,
                 _activeSettings.TelnetPort,
@@ -222,12 +366,6 @@ namespace LumiaRecPro.Services
                 return false;
             }
 
-            if (!diag.ScreenCaptureFound)
-            {
-                EmitError("Не найден " + _activeSettings.ScreenCapturePath + ". Убедись, что CMD Injector полностью установлен и телефон перезагружен.");
-                return false;
-            }
-
             if (!string.IsNullOrEmpty(diag.ResolvedHost))
             {
                 _activeSettings.TelnetHost = diag.ResolvedHost;
@@ -239,6 +377,31 @@ namespace LumiaRecPro.Services
             if (!string.IsNullOrEmpty(diag.ResolvedScreenCapturePath))
             {
                 _activeSettings.ScreenCapturePath = diag.ResolvedScreenCapturePath;
+            }
+
+            bool wantNativeEngine = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264;
+            string engineExePath = null;
+            if (wantNativeEngine)
+            {
+                engineExePath = await EnsureNativeEngineDeployedAsync();
+                if (string.IsNullOrEmpty(engineExePath))
+                {
+                    if (diag.ScreenCaptureFound)
+                    {
+                        AppLogger.Warn("LumiaCaptureEngine.exe не найден в пакете, переключаемся на ScreenCapture.exe.");
+                        wantNativeEngine = false;
+                    }
+                    else
+                    {
+                        EmitError("Встроенный движок LumiaCaptureEngine.exe и ScreenCapture.exe не найдены.");
+                        return false;
+                    }
+                }
+            }
+            else if (!diag.ScreenCaptureFound)
+            {
+                EmitError("Не найден " + _activeSettings.ScreenCapturePath + ". Убедись, что CMD Injector полностью установлен.");
+                return false;
             }
 
             // Step 2: Optional countdown with audio ticks.
@@ -274,7 +437,7 @@ namespace LumiaRecPro.Services
                 }
             }
 
-            // Step 3: Prepare clean CaptureSession folder, ExtendedExecution, DisplayRequest, and batch script.
+            // Step 3: Prepare clean CaptureSession folder, ExtendedExecution, DisplayRequest, audio & capture.
             try
             {
                 _sessionFolder = await ApplicationData.Current.LocalFolder.CreateFolderAsync(
@@ -283,10 +446,9 @@ namespace LumiaRecPro.Services
 
                 await AcquireBackgroundResourcesAsync();
 
-                StorageFile batchFile = await WriteCaptureBatchAsync(_sessionFolder, _activeSettings);
-
+                bool shouldRecordMic = _activeSettings.RecordMicrophone && Math.Abs(_activeSettings.SpeedMultiplier - 1.0) < 0.01;
                 bool audioOk = false;
-                if (_activeSettings.RecordMicrophone)
+                if (shouldRecordMic)
                 {
                     audioOk = await _audioRecorder.StartAsync(_sessionFolder, _activeSettings.AudioQuality);
                 }
@@ -296,26 +458,104 @@ namespace LumiaRecPro.Services
                 await CloseCaptureTelnetSessionAsync();
                 _captureTelnetSession = await _telnet.OpenPersistentSessionAsync(_activeSettings.TelnetHost, _activeSettings.TelnetPort);
 
-                string launchCmd = string.Format(CultureInfo.InvariantCulture, "call \"{0}\"", batchFile.Path);
-                AppLogger.Info("Запуск цикла захвата в постоянной сессии CMD Injector...");
-                await _captureTelnetSession.SendLineAsync(launchCmd);
+                if (wantNativeEngine)
+                {
+                    _isNativeEngineSession = true;
+                    string rawMp4Path = Path.Combine(_sessionFolder.Path, RawVideoFileName);
+                    string statusPath = Path.Combine(_sessionFolder.Path, EngineStatusFileName);
+                    string stopFlagPath = Path.Combine(_sessionFolder.Path, "stop.flag");
+                    string doneFlagPath = Path.Combine(_sessionFolder.Path, "done.flag");
+                    string logPath = Path.Combine(_sessionFolder.Path, EngineLogFileName);
 
-                // Briefly verify capture_loop.bat started inside CMD Injector.
-                bool batchStarted = false;
-                DateTime startWaitDeadline = DateTime.UtcNow.AddMilliseconds(3500);
-                while (DateTime.UtcNow < startWaitDeadline)
-                {
-                    IStorageItem startedFlag = await _sessionFolder.TryGetItemAsync("started.flag");
-                    if (startedFlag != null)
+                    int bitrateBps = Math.Max(1, _activeSettings.BitrateMbps) * 1000000;
+                    string engineCmd = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "\"{0}\" --out \"{1}\" --status \"{2}\" --stop \"{3}\" --done \"{4}\" --log \"{5}\" --res {6} --fps {7} --bitrate {8} --maxsec {9} --speed {10:0.##}",
+                        engineExePath,
+                        rawMp4Path,
+                        statusPath,
+                        stopFlagPath,
+                        doneFlagPath,
+                        logPath,
+                        (int)_activeSettings.Resolution,
+                        _activeSettings.TargetFps,
+                        bitrateBps,
+                        _activeSettings.MaxDurationSeconds,
+                        _activeSettings.SpeedMultiplier);
+
+                    AppLogger.Info("Запуск GPU H.264: " + _activeSettings.GetSummaryText());
+                    await _captureTelnetSession.SendLineAsync(engineCmd);
+
+                    bool engineStarted = false;
+                    bool earlyDone = false;
+                    DateTime deadline = DateTime.UtcNow.AddMilliseconds(5000);
+                    while (DateTime.UtcNow < deadline)
                     {
-                        batchStarted = true;
-                        break;
+                        IStorageItem doneItem = await _sessionFolder.TryGetItemAsync("done.flag");
+                        if (doneItem != null)
+                        {
+                            earlyDone = true;
+                            break;
+                        }
+                        IStorageItem statusItem = await _sessionFolder.TryGetItemAsync(EngineStatusFileName);
+                        if (statusItem != null)
+                        {
+                            engineStarted = true;
+                            break;
+                        }
+                        await Task.Delay(100);
                     }
-                    await Task.Delay(150);
+
+                    await AppendLogFileToAppLoggerAsync(_sessionFolder, EngineLogFileName, "Engine");
+
+                    if (earlyDone || !engineStarted)
+                    {
+                        string doneText = await ReadSessionTextFileAsync(_sessionFolder, "done.flag");
+                        string failMsg = ParseKeyValue(doneText, "message");
+                        if (string.IsNullOrWhiteSpace(failMsg))
+                        {
+                            string outSnap = _captureTelnetSession != null ? _captureTelnetSession.GetCapturedOutput() : string.Empty;
+                            failMsg = !string.IsNullOrWhiteSpace(outSnap)
+                                ? "LumiaCaptureEngine.exe завершился при запуске. Подробности во вкладке CMD -> Журнал."
+                                : "LumiaCaptureEngine.exe не ответил за 5 сек. Попробуй режим Legacy во вкладке CMD или настройках.";
+                        }
+                        else
+                        {
+                            failMsg = "Ошибка движка захвата: " + failMsg + " (подробности в Журнале CMD).";
+                        }
+
+                        await CleanupFailedStartAsync();
+                        EmitError(failMsg);
+                        return false;
+                    }
+
+                    // Parse initial telemetry status
+                    await PollNativeStatusAsync();
                 }
-                if (!batchStarted)
+                else
                 {
-                    AppLogger.Warn("started.flag пока не создан (продолжаем, медленный отклик cmd.exe).");
+                    _isNativeEngineSession = false;
+                    StorageFile batchFile = await WriteLegacyCaptureBatchAsync(_sessionFolder, _activeSettings);
+                    string launchCmd = string.Format(CultureInfo.InvariantCulture, "call \"{0}\"", batchFile.Path);
+                    AppLogger.Info("Запуск Legacy-захвата (ScreenCapture.exe)...");
+                    await _captureTelnetSession.SendLineAsync(launchCmd);
+
+                    bool batchStarted = false;
+                    DateTime startWaitDeadline = DateTime.UtcNow.AddMilliseconds(3500);
+                    while (DateTime.UtcNow < startWaitDeadline)
+                    {
+                        IStorageItem startedFlag = await _sessionFolder.TryGetItemAsync("started.flag");
+                        if (startedFlag != null)
+                        {
+                            batchStarted = true;
+                            break;
+                        }
+                        await Task.Delay(150);
+                    }
+                    if (!batchStarted)
+                    {
+                        AppLogger.Warn("started.flag пока не создан (продолжаем, медленный отклик cmd.exe).");
+                    }
                 }
 
                 _recordStartUtc = DateTime.UtcNow;
@@ -335,12 +575,16 @@ namespace LumiaRecPro.Services
                 {
                     State = RecorderState.Recording,
                     Elapsed = TimeSpan.Zero,
-                    FrameCount = 0,
-                    EffectiveFps = 0,
-                    BufferMegabytes = 0,
+                    FrameCount = _cachedNativeFrames,
+                    EffectiveFps = _cachedNativeFps,
+                    BufferMegabytes = _cachedNativeMb,
                     IsAudioRecording = audioOk,
                     IsBackgroundActive = _extSession != null,
-                    StatusMessage = "Идёт запись экрана..."
+                    ActiveResolutionText = _cachedNativeResText,
+                    EngineTierText = _cachedNativeTierText,
+                    StatusMessage = _isNativeEngineSession
+                        ? string.Format(CultureInfo.InvariantCulture, "Идёт запись {0} ({1})...", _cachedNativeResText, _cachedNativeTierText)
+                        : "Идёт запись (Legacy ScreenCapture)..."
                 });
 
                 return true;
@@ -381,7 +625,7 @@ namespace LumiaRecPro.Services
             {
                 State = RecorderState.Stopping,
                 Elapsed = recordedDuration,
-                StatusMessage = "Завершение захвата кадров..."
+                StatusMessage = _isNativeEngineSession ? "Завершение видеопотока H.264..." : "Завершение захвата кадров..."
             });
 
             ToastNotificationHelper.ClearRecordingToast();
@@ -389,6 +633,12 @@ namespace LumiaRecPro.Services
             if (_activeSettings != null)
             {
                 await _cueService.PlayCueAsync(AudioCueKind.RecordStop, _activeSettings.EnableSoundCues);
+            }
+
+            if (_isNativeEngineSession)
+            {
+                await StopAndSaveNativeSessionAsync(recordedDuration);
+                return;
             }
 
             StorageFile audioFile = await _audioRecorder.StopAsync();
@@ -417,6 +667,157 @@ namespace LumiaRecPro.Services
 
             await CloseCaptureTelnetSessionAsync();
             await EncodeCurrentSessionAsync(audioFile, recordedDuration);
+        }
+
+        private async Task StopAndSaveNativeSessionAsync(TimeSpan recordedDuration)
+        {
+            _state = RecorderState.Encoding;
+            try
+            {
+                if (_sessionFolder == null)
+                {
+                    throw new InvalidOperationException("Папка сессии отсутствует.");
+                }
+
+                // Trigger instant stop in native engine AND stop mic simultaneously.
+                try
+                {
+                    await _sessionFolder.CreateFileAsync("stop.flag", CreationCollisionOption.OpenIfExists);
+                }
+                catch
+                {
+                    // Ignore flag race.
+                }
+
+                StorageFile audioFile = await _audioRecorder.StopAsync();
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Encoding,
+                    Elapsed = recordedDuration,
+                    EncodingProgress = 20.0,
+                    StatusMessage = "Финализация MP4 H.264..."
+                });
+
+                bool doneArrived = await WaitForSessionFileAsync(_sessionFolder, "done.flag", 10000);
+                await AppendLogFileToAppLoggerAsync(_sessionFolder, EngineLogFileName, "Engine");
+
+                StorageFile rawVideoFile = await FindValidMp4InFolderAsync(_sessionFolder, RawVideoFileName);
+                if (rawVideoFile == null)
+                {
+                    string doneText = await ReadSessionTextFileAsync(_sessionFolder, "done.flag");
+                    string msg = ParseKeyValue(doneText, "message");
+                    throw new InvalidOperationException(
+                        !string.IsNullOrEmpty(msg)
+                            ? "Движок не сохранил видео: " + msg
+                            : (doneArrived ? "Файл raw_video.mp4 пустой или повреждён." : "Таймаут финализации видеопотока H.264."));
+                }
+
+                StorageFile finalSourceMp4 = rawVideoFile;
+
+                if (audioFile != null)
+                {
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Encoding,
+                        Elapsed = recordedDuration,
+                        EncodingProgress = 55.0,
+                        StatusMessage = "Склейка звука (без перекодирования)..."
+                    });
+
+                    // Allow cmd.exe prompt to settle right after LumiaCaptureEngine exits.
+                    await Task.Delay(150);
+
+                    string engineExePath = Path.Combine(ApplicationData.Current.LocalFolder.Path, NativeEngineFileName);
+                    string finalMuxedPath = Path.Combine(_sessionFolder.Path, FinalMuxedFileName);
+                    string muxDonePath = Path.Combine(_sessionFolder.Path, MuxDoneFileName);
+                    string muxLogPath = Path.Combine(_sessionFolder.Path, MuxLogFileName);
+
+                    await DeleteSessionFileIfExistsAsync(_sessionFolder, MuxDoneFileName);
+                    await DeleteSessionFileIfExistsAsync(_sessionFolder, FinalMuxedFileName);
+
+                    if (_captureTelnetSession == null || !_captureTelnetSession.IsConnected)
+                    {
+                        await CloseCaptureTelnetSessionAsync();
+                        _captureTelnetSession = await _telnet.OpenPersistentSessionAsync(_activeSettings.TelnetHost, _activeSettings.TelnetPort);
+                    }
+
+                    string muxCmd = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "\"{0}\" --mux \"{1}\" \"{2}\" \"{3}\" \"{4}\" \"{5}\"",
+                        engineExePath,
+                        rawVideoFile.Path,
+                        audioFile.Path,
+                        finalMuxedPath,
+                        muxDonePath,
+                        muxLogPath);
+
+                    AppLogger.Info("Lossless remux видео + микрофона...");
+                    await _captureTelnetSession.SendLineAsync(muxCmd);
+
+                    bool muxDone = await WaitForSessionFileAsync(_sessionFolder, MuxDoneFileName, 15000);
+                    await AppendLogFileToAppLoggerAsync(_sessionFolder, MuxLogFileName, "Mux");
+
+                    if (muxDone)
+                    {
+                        string muxStatus = await ReadSessionTextFileAsync(_sessionFolder, MuxDoneFileName);
+                        string okVal = ParseKeyValue(muxStatus, "ok");
+                        StorageFile muxedFile = await FindValidMp4InFolderAsync(_sessionFolder, FinalMuxedFileName);
+                        if (string.Equals(okVal, "1", StringComparison.Ordinal) && muxedFile != null)
+                        {
+                            finalSourceMp4 = muxedFile;
+                        }
+                        else
+                        {
+                            AppLogger.Warn("Remux звука не удался (ok=" + okVal + "), сохраняем видео без микрофона.");
+                        }
+                    }
+                    else
+                    {
+                        AppLogger.Warn("Таймаут remux звука, сохраняем видео без микрофона.");
+                    }
+                }
+
+                await CloseCaptureTelnetSessionAsync();
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Encoding,
+                    Elapsed = recordedDuration,
+                    EncodingProgress = 88.0,
+                    StatusMessage = "Сохранение MP4 в Галерею..."
+                });
+
+                StorageFolder videosFolder = await _library.GetOrCreateVideosFolderAsync();
+                StorageFile resultFile = await _encoder.SaveReadyMp4Async(finalSourceMp4, videosFolder);
+
+                if (_activeSettings == null || _activeSettings.AutoCleanupTempFrames)
+                {
+                    await DiscardPendingSessionAsync();
+                }
+
+                BasicPropertiesInfo(resultFile, recordedDuration);
+
+                var completedHandler = RecordingCompleted;
+                if (completedHandler != null)
+                {
+                    await DispatchAsync(() => completedHandler(this, resultFile));
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка сохранения записи GPU", ex);
+                EmitError(ex.Message);
+            }
+            finally
+            {
+                await CloseCaptureTelnetSessionAsync();
+                ReleaseBackgroundResources();
+                _isStopping = false;
+                _isNativeEngineSession = false;
+                _state = RecorderState.Idle;
+                EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
+            }
         }
 
         public async Task<int> TakeScreenshotsAsync(RecorderSettings settings, int count, int delaySeconds)
@@ -642,6 +1043,61 @@ namespace LumiaRecPro.Services
             TimeSpan elapsed = DateTime.UtcNow - _recordStartUtc;
             _telemetryTickCount++;
 
+            if (_isNativeEngineSession)
+            {
+                await PollNativeStatusAsync();
+                if (_state != RecorderState.Recording)
+                {
+                    return;
+                }
+
+                // Check if native engine already finished (e.g. reached --maxsec)
+                try
+                {
+                    IStorageItem doneItem = await _sessionFolder.TryGetItemAsync("done.flag");
+                    if (doneItem != null && !_autoStopTriggered && !_isStopping)
+                    {
+                        _autoStopTriggered = true;
+                        AppLogger.Info("Движок завершил запись по лимиту времени.");
+                        await StopRecordingAsync();
+                        return;
+                    }
+                }
+                catch
+                {
+                    // Ignore transient check error.
+                }
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Recording,
+                    Elapsed = elapsed,
+                    FrameCount = _cachedNativeFrames,
+                    EffectiveFps = _cachedNativeFps,
+                    BufferMegabytes = _cachedNativeMb,
+                    IsAudioRecording = _audioRecorder.IsRecording,
+                    IsBackgroundActive = _extSession != null,
+                    ActiveResolutionText = _cachedNativeResText,
+                    EngineTierText = _cachedNativeTierText,
+                    StatusMessage = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Запись {0} ({1}) • {2:0.0} FPS",
+                        _cachedNativeResText,
+                        _cachedNativeTierText,
+                        _cachedNativeFps)
+                });
+
+                if (_activeSettings != null &&
+                    _activeSettings.MaxDurationSeconds > 0 &&
+                    elapsed.TotalSeconds >= _activeSettings.MaxDurationSeconds + 1.5 &&
+                    !_autoStopTriggered)
+                {
+                    _autoStopTriggered = true;
+                    await StopRecordingAsync();
+                }
+                return;
+            }
+
             if (_telemetryTickCount == 1 || _telemetryTickCount % 2 == 0)
             {
                 try
@@ -687,7 +1143,9 @@ namespace LumiaRecPro.Services
                 BufferMegabytes = mb,
                 IsAudioRecording = _audioRecorder.IsRecording,
                 IsBackgroundActive = _extSession != null,
-                StatusMessage = _extSession != null ? "Запись в фоне активна" : "Запись экрана (держите приложение или сверните)"
+                ActiveResolutionText = _activeSettings != null ? _activeSettings.GetResolutionLabel() : "Legacy",
+                EngineTierText = "Legacy",
+                StatusMessage = _extSession != null ? "Запись Legacy в фоне активна" : "Запись Legacy (ScreenCapture.exe)"
             });
 
             if (_activeSettings != null &&
@@ -701,7 +1159,52 @@ namespace LumiaRecPro.Services
             }
         }
 
-        private static async Task<StorageFile> WriteCaptureBatchAsync(StorageFolder sessionFolder, RecorderSettings settings)
+        private async Task PollNativeStatusAsync()
+        {
+            if (_sessionFolder == null)
+            {
+                return;
+            }
+
+            string text = await ReadSessionTextFileAsync(_sessionFolder, EngineStatusFileName);
+            if (string.IsNullOrEmpty(text))
+            {
+                return;
+            }
+
+            int frames;
+            if (int.TryParse(ParseKeyValue(text, "frames"), NumberStyles.Integer, CultureInfo.InvariantCulture, out frames))
+            {
+                _cachedNativeFrames = frames;
+            }
+
+            double fps;
+            if (double.TryParse(ParseKeyValue(text, "fps"), NumberStyles.Float, CultureInfo.InvariantCulture, out fps))
+            {
+                _cachedNativeFps = fps;
+            }
+
+            ulong bytes;
+            if (ulong.TryParse(ParseKeyValue(text, "bytes"), NumberStyles.Integer, CultureInfo.InvariantCulture, out bytes))
+            {
+                _cachedNativeMb = bytes / (1024.0 * 1024.0);
+            }
+
+            string wStr = ParseKeyValue(text, "width");
+            string hStr = ParseKeyValue(text, "height");
+            if (!string.IsNullOrEmpty(wStr) && !string.IsNullOrEmpty(hStr))
+            {
+                _cachedNativeResText = wStr + "x" + hStr;
+            }
+
+            string tierName = ParseKeyValue(text, "tier_name");
+            if (!string.IsNullOrEmpty(tierName))
+            {
+                _cachedNativeTierText = tierName;
+            }
+        }
+
+        private static async Task<StorageFile> WriteLegacyCaptureBatchAsync(StorageFolder sessionFolder, RecorderSettings settings)
         {
             string batPath = "capture_loop.bat";
             StorageFile batFile = await sessionFolder.CreateFileAsync(batPath, CreationCollisionOption.ReplaceExisting);
@@ -733,37 +1236,156 @@ namespace LumiaRecPro.Services
             sb.AppendLine("set \"Padded=00000!Num!\"");
             sb.AppendLine("set \"Padded=!Padded:~-5!\"");
             sb.AppendLine(">>\"%LogFile%\" echo !Padded! !TIME!");
-
-            if (settings.CaptureMode == CaptureEngineMode.TurboParallel)
+            sb.AppendLine("\"%ScreenCap%\" \"%FramesDir%\\f_!Padded!.jpg\"");
+            if (settings.FrameDelaySeconds > 0)
             {
-                sb.AppendLine("start \"\" /b \"%ScreenCap%\" \"%FramesDir%\\f_!Padded!.jpg\"");
-                if (settings.FrameDelaySeconds > 0)
-                {
-                    sb.AppendLine("if exist \"%SystemRoot%\\System32\\sleep.exe\" sleep.exe " + settings.FrameDelaySeconds);
-                }
+                sb.AppendLine("if exist \"%SystemRoot%\\System32\\sleep.exe\" sleep.exe " + settings.FrameDelaySeconds);
             }
-            else
-            {
-                sb.AppendLine("\"%ScreenCap%\" \"%FramesDir%\\f_!Padded!.jpg\"");
-                if (settings.FrameDelaySeconds > 0)
-                {
-                    sb.AppendLine("if exist \"%SystemRoot%\\System32\\sleep.exe\" sleep.exe " + settings.FrameDelaySeconds);
-                }
-            }
-
             sb.AppendLine("if exist \"%StopFlag%\" goto Done");
             sb.AppendLine("if !Num! GEQ " + MaxCaptureFrames + " goto Done");
             sb.AppendLine("goto Loop");
             sb.AppendLine(":Done");
-            if (settings.CaptureMode == CaptureEngineMode.TurboParallel)
-            {
-                sb.AppendLine("if exist \"%SystemRoot%\\System32\\sleep.exe\" sleep.exe 1");
-            }
             sb.AppendLine(">\"%DoneFlag%\" echo done");
             sb.AppendLine("goto :EOF");
 
-            await FileIO.WriteBytesAsync(batFile, new UTF8Encoding(false).GetBytes(sb.ToString()));
+            await FileIO.WriteBytesAsync(batFile, Utf8NoBom.GetBytes(sb.ToString()));
             return batFile;
+        }
+
+        private static async Task<StorageFile> FindValidMp4InFolderAsync(StorageFolder folder, string fileName)
+        {
+            if (folder == null || string.IsNullOrEmpty(fileName))
+            {
+                return null;
+            }
+            try
+            {
+                IStorageItem item = await folder.TryGetItemAsync(fileName);
+                var file = item as StorageFile;
+                if (file != null)
+                {
+                    var props = await file.GetBasicPropertiesAsync();
+                    if (props.Size > 1024)
+                    {
+                        return file;
+                    }
+                }
+            }
+            catch
+            {
+                // Ignore storage probe error.
+            }
+            return null;
+        }
+
+        private static async Task<bool> WaitForSessionFileAsync(StorageFolder folder, string fileName, int timeoutMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    IStorageItem item = await folder.TryGetItemAsync(fileName);
+                    if (item != null)
+                    {
+                        await Task.Delay(60);
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // Ignore transient check failure.
+                }
+                await Task.Delay(120);
+            }
+            return false;
+        }
+
+        private static async Task<string> ReadSessionTextFileAsync(StorageFolder folder, string fileName)
+        {
+            if (folder == null || string.IsNullOrEmpty(fileName))
+            {
+                return string.Empty;
+            }
+            try
+            {
+                IStorageItem item = await folder.TryGetItemAsync(fileName);
+                var file = item as StorageFile;
+                if (file == null)
+                {
+                    return string.Empty;
+                }
+
+                using (Stream stream = await file.OpenStreamForReadAsync())
+                {
+                    byte[] buffer = new byte[16384];
+                    int read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                    if (read <= 0)
+                    {
+                        return string.Empty;
+                    }
+                    return Encoding.UTF8.GetString(buffer, 0, read);
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static async Task AppendLogFileToAppLoggerAsync(StorageFolder folder, string fileName, string prefix)
+        {
+            string logText = await ReadSessionTextFileAsync(folder, fileName);
+            if (string.IsNullOrWhiteSpace(logText))
+            {
+                return;
+            }
+
+            string[] lines = logText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                AppLogger.Info("[" + prefix + "] " + lines[i].Trim());
+            }
+        }
+
+        private static async Task DeleteSessionFileIfExistsAsync(StorageFolder folder, string fileName)
+        {
+            if (folder == null || string.IsNullOrEmpty(fileName))
+            {
+                return;
+            }
+            try
+            {
+                IStorageItem item = await folder.TryGetItemAsync(fileName);
+                if (item != null)
+                {
+                    await item.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                }
+            }
+            catch
+            {
+                // Ignore delete error.
+            }
+        }
+
+        private static string ParseKeyValue(string text, string key)
+        {
+            if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(key))
+            {
+                return string.Empty;
+            }
+
+            string prefix = key + "=";
+            string[] lines = text.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    return line.Substring(prefix.Length).Trim();
+                }
+            }
+            return string.Empty;
         }
 
         private async Task AcquireBackgroundResourcesAsync()
@@ -802,7 +1424,7 @@ namespace LumiaRecPro.Services
                 {
                     session.Revoked -= ExtSession_Revoked;
                     session.Dispose();
-                    AppLogger.Warn("ExtendedExecution отклонён системой (" + result + "). Запись работает через внешний cmd.exe.");
+                    AppLogger.Warn("ExtendedExecution отклонён системой (" + result + "). Запись работает через внешний процесс.");
                 }
             }
             catch (Exception ex)
@@ -856,10 +1478,22 @@ namespace LumiaRecPro.Services
             {
                 _telemetryTimer.Stop();
             }
+            if (_sessionFolder != null)
+            {
+                try
+                {
+                    await _sessionFolder.CreateFileAsync("stop.flag", CreationCollisionOption.OpenIfExists);
+                }
+                catch
+                {
+                    // Ignore stop flag creation failure.
+                }
+            }
             await CloseCaptureTelnetSessionAsync();
             await _audioRecorder.StopAsync();
             ReleaseBackgroundResources();
             ToastNotificationHelper.ClearRecordingToast();
+            _isNativeEngineSession = false;
             _state = RecorderState.Idle;
         }
 
