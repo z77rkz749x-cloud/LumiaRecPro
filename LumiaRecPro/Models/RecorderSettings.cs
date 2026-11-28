@@ -21,8 +21,11 @@ namespace LumiaRecPro.Models
 
     public enum CaptureEngineMode
     {
-        NativeGpuH264 = 0,
-        LegacyScreenCapture = 1
+        Auto = 0,
+        WindowsGraphicsCapture = 1,
+        MixedRealityCamera = 2,
+        NativeGpuH264 = 3,
+        LegacyScreenCapture = 4
     }
 
     public enum AudioQualityPreset
@@ -35,7 +38,7 @@ namespace LumiaRecPro.Models
     public sealed class RecorderSettings
     {
         private const string Prefix = "LumiaRecPro_";
-        private const int CurrentSchemaVersion = 2;
+        private const int CurrentSchemaVersion = 3;
 
         public ResolutionPreset Resolution { get; set; }
         public TimingMode TimingMode { get; set; }
@@ -79,7 +82,7 @@ namespace LumiaRecPro.Models
             AudioVolumePercent = 100;
 
             CountdownSeconds = 3;
-            CaptureMode = CaptureEngineMode.NativeGpuH264;
+            CaptureMode = CaptureEngineMode.Auto;
             FrameDelaySeconds = 0;
             MaxDurationSeconds = 0;
 
@@ -112,7 +115,7 @@ namespace LumiaRecPro.Models
                 settings.AudioVolumePercent = ClampInt(GetInt(values, "AudioVolumePercent", 100), 0, 150);
 
                 settings.CountdownSeconds = ClampInt(GetInt(values, "CountdownSeconds", 3), 0, 15);
-                settings.CaptureMode = ClampEnum(GetInt(values, "CaptureMode", (int)CaptureEngineMode.NativeGpuH264), CaptureEngineMode.NativeGpuH264, CaptureEngineMode.LegacyScreenCapture);
+                settings.CaptureMode = ClampEnum(GetInt(values, "CaptureMode", (int)CaptureEngineMode.Auto), CaptureEngineMode.Auto, CaptureEngineMode.LegacyScreenCapture);
                 settings.FrameDelaySeconds = ClampInt(GetInt(values, "FrameDelaySeconds", 0), 0, 10);
                 settings.MaxDurationSeconds = ClampInt(GetInt(values, "MaxDurationSeconds", 0), 0, 3600);
 
@@ -135,7 +138,7 @@ namespace LumiaRecPro.Models
                     {
                         settings.BitrateMbps = 12;
                     }
-                    settings.CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    settings.CaptureMode = CaptureEngineMode.Auto;
                     settings.Save();
                 }
             }
@@ -227,7 +230,7 @@ namespace LumiaRecPro.Models
                     TargetFps = 60;
                     BitrateMbps = 12;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    CaptureMode = CaptureEngineMode.Auto;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -239,7 +242,7 @@ namespace LumiaRecPro.Models
                     TargetFps = 60;
                     BitrateMbps = 20;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    CaptureMode = CaptureEngineMode.Auto;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -250,7 +253,7 @@ namespace LumiaRecPro.Models
                     TargetFps = 30;
                     BitrateMbps = 12;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    CaptureMode = CaptureEngineMode.Auto;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -261,7 +264,7 @@ namespace LumiaRecPro.Models
                     TargetFps = 30;
                     BitrateMbps = 8;
                     SpeedMultiplier = 2.0;
-                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    CaptureMode = CaptureEngineMode.Auto;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = false;
                     break;
@@ -273,7 +276,7 @@ namespace LumiaRecPro.Models
                     TargetFps = 30;
                     BitrateMbps = 5;
                     SpeedMultiplier = 1.0;
-                    CaptureMode = CaptureEngineMode.NativeGpuH264;
+                    CaptureMode = CaptureEngineMode.Auto;
                     FrameDelaySeconds = 0;
                     RecordMicrophone = true;
                     break;
@@ -302,7 +305,25 @@ namespace LumiaRecPro.Models
         public string GetSummaryText()
         {
             string res = GetResolutionLabel();
-            string engine = CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Legacy";
+            string engine;
+            switch (CaptureMode)
+            {
+                case CaptureEngineMode.WindowsGraphicsCapture:
+                    engine = "Экран Win";
+                    break;
+                case CaptureEngineMode.MixedRealityCamera:
+                    engine = "MR/Камера";
+                    break;
+                case CaptureEngineMode.NativeGpuH264:
+                    engine = "Lumia GPU";
+                    break;
+                case CaptureEngineMode.LegacyScreenCapture:
+                    engine = "Legacy";
+                    break;
+                default:
+                    engine = "Авто";
+                    break;
+            }
             string fpsText = string.Format(CultureInfo.InvariantCulture, "{0} FPS", TargetFps);
             string speed = Math.Abs(SpeedMultiplier - 1.0) < 0.01
                 ? string.Empty

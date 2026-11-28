@@ -268,6 +268,78 @@ namespace LumiaRecPro.Services
             return outputFile;
         }
 
+        public async Task<StorageFile> MergeVideoAndAudioAsync(
+            StorageFile videoFile,
+            StorageFile audioFile,
+            StorageFolder outputFolder,
+            RecorderSettings settings,
+            IProgress<double> progress,
+            CancellationToken cancellationToken)
+        {
+            if (videoFile == null || outputFolder == null)
+            {
+                throw new ArgumentNullException("videoFile");
+            }
+
+            if (audioFile == null)
+            {
+                return await SaveReadyMp4Async(videoFile, outputFolder);
+            }
+
+            MediaClip clip = await MediaClip.CreateFromFileAsync(videoFile);
+            var composition = new MediaComposition();
+            composition.Clips.Add(clip);
+
+            try
+            {
+                BackgroundAudioTrack audioTrack = await BackgroundAudioTrack.CreateFromFileAsync(audioFile);
+                double rawVol = Math.Max(0.0, Math.Min(1.5, (settings != null ? settings.AudioVolumePercent : 100) / 100.0));
+                try
+                {
+                    audioTrack.Volume = rawVol;
+                }
+                catch
+                {
+                    audioTrack.Volume = Math.Max(0.0, Math.Min(1.0, rawVol));
+                }
+
+                if (audioTrack.OriginalDuration > composition.Duration && composition.Duration > TimeSpan.Zero)
+                {
+                    audioTrack.TrimTimeFromEnd = audioTrack.OriginalDuration - composition.Duration;
+                }
+
+                composition.BackgroundAudioTracks.Add(audioTrack);
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Не удалось прикрепить аудиодорожку к видео (" + ex.Message + "), сохраняем без звука.");
+                return await SaveReadyMp4Async(videoFile, outputFolder);
+            }
+
+            var vidProps = await videoFile.Properties.GetVideoPropertiesAsync();
+            uint w = vidProps.Width > 0 ? (vidProps.Width == 1080 ? 1080u : (vidProps.Width / 16u) * 16u) : 1280u;
+            uint h = vidProps.Height > 0 ? (vidProps.Height == 1080 ? 1080u : (vidProps.Height / 16u) * 16u) : 720u;
+            if (w < 160) w = 160;
+            if (h < 160) h = 160;
+
+            MediaEncodingProfile profile = MediaEncodingProfile.CreateMp4(SelectQualityBySize((int)w, (int)h));
+            profile.Video.Width = w;
+            profile.Video.Height = h;
+            if (settings != null)
+            {
+                profile.Video.Bitrate = (uint)(Math.Max(1, settings.BitrateMbps) * 1000000);
+                uint fps = (uint)Math.Max(1, Math.Min(60, settings.TargetFps));
+                profile.Video.FrameRate.Numerator = fps;
+                profile.Video.FrameRate.Denominator = 1;
+            }
+
+            string outputName = string.Format(CultureInfo.InvariantCulture, "LumiaRec_{0:yyyyMMdd_HHmmss}.mp4", DateTime.Now);
+            StorageFile outputFile = await outputFolder.CreateFileAsync(outputName, CreationCollisionOption.GenerateUniqueName);
+
+            await RenderCompositionAsync(composition, outputFile, profile, 35.0, 100.0, progress, cancellationToken);
+            return outputFile;
+        }
+
         private static async Task RenderCompositionAsync(
             MediaComposition composition,
             StorageFile outputFile,

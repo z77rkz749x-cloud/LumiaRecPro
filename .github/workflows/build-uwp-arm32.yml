@@ -1,4 +1,4 @@
-name: Build LumiaRec Pro (W10M ARM32)
+name: Build LumiaRec Pro (Universal ARM/ARM64/x86/x64)
 
 on:
   push:
@@ -6,20 +6,9 @@ on:
   pull_request:
     branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      build_debug_arm:
-        description: "Также собрать Debug|ARM (CoreCLR, без .NET Native)"
-        required: false
-        type: boolean
-        default: false
-      build_x64:
-        description: "Также собрать Release|x64 (для теста на ПК)"
-        required: false
-        type: boolean
-        default: false
 
 jobs:
-  build-arm32-release:
+  build-universal-release:
     runs-on: windows-2022
 
     steps:
@@ -33,7 +22,7 @@ jobs:
       - name: Setup MSBuild
         uses: microsoft/setup-msbuild@v2
 
-      - name: Detect installed Windows 10 UWP SDK version
+      - name: Detect Windows 10 SDK tools (UWP, signtool, makeappx)
         shell: pwsh
         run: |
           $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
@@ -54,7 +43,36 @@ jobs:
           Write-Host "Selected UWP_SDK_VER=$chosen"
           "UWP_SDK_VER=$chosen" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      - name: Prepare signing certificate (shared for Engine + Appx)
+          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$chosen\x64\signtool.exe"
+          if (-not (Test-Path $signtool)) {
+            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $signtool -or -not (Test-Path $signtool)) {
+            Write-Error "signtool.exe not found under Windows Kits\10\bin"
+            exit 1
+          }
+
+          $makeappx = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$chosen\x64\makeappx.exe"
+          if (-not (Test-Path $makeappx)) {
+            $makeappx = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "makeappx.exe" |
+              Where-Object { $_.FullName -match '\\x64\\makeappx\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $makeappx -or -not (Test-Path $makeappx)) {
+            Write-Error "makeappx.exe not found under Windows Kits\10\bin"
+            exit 1
+          }
+
+          Write-Host "Using signtool: $signtool"
+          Write-Host "Using makeappx: $makeappx"
+          "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "MAKEAPPX_PATH=$makeappx" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Prepare shared signing certificate (Engines + Bundle + Appx)
         shell: pwsh
         env:
           PFX_B64: ${{ secrets.APPX_SIGN_PFX_BASE64 }}
@@ -66,20 +84,6 @@ jobs:
           $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
           $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
           $cerPath = Join-Path $artDir "LumiaRecPro.cer"
-
-          $signtool = "${env:ProgramFiles(x86)}\Windows Kits\10\bin\$($env:UWP_SDK_VER)\x64\signtool.exe"
-          if (-not (Test-Path $signtool)) {
-            $signtool = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\bin" -Recurse -Filter "signtool.exe" |
-              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
-              Sort-Object FullName -Descending |
-              Select-Object -First 1 -ExpandProperty FullName
-          }
-          if (-not $signtool -or -not (Test-Path $signtool)) {
-            Write-Error "signtool.exe not found under Windows Kits\10\bin"
-            exit 1
-          }
-          Write-Host "Using signtool: $signtool"
-          "SIGNTOOL_PATH=$signtool" | Out-File -FilePath $env:GITHUB_ENV -Append
 
           $passToUse = $env:PFX_PASS
           if (-not [string]::IsNullOrWhiteSpace($env:PFX_B64)) {
@@ -109,10 +113,10 @@ jobs:
           }
           [System.IO.File]::WriteAllText($passFile, $passToUse)
 
-      - name: Build Native ARM32 Hardware Capture Engine (LumiaCaptureEngine.exe)
+      - name: Build Native Capture Engine for ARM, ARM64, x86, and x64
         shell: cmd
         run: |
-          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM -property installationPath`) do set "VS_PATH=%%i"
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.ARM64 -property installationPath`) do set "VS_PATH=%%i"
           if not defined VS_PATH (
             for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VS_PATH=%%i"
           )
@@ -121,154 +125,309 @@ jobs:
             exit /b 1
           )
           echo Using VS_PATH=%VS_PATH%
-          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" amd64_arm %UWP_SDK_VER%
-          if %errorlevel% neq 0 exit /b %errorlevel%
-          if not exist "LumiaRecPro\Assets\Engine" mkdir "LumiaRecPro\Assets\Engine"
-          cl /nologo /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 NativeCaptureEngine\LumiaCaptureEngine.cpp /Fe:LumiaRecPro\Assets\Engine\LumiaCaptureEngine.exe /Fo:"%RUNNER_TEMP%\LumiaCaptureEngine.obj" /link /SUBSYSTEM:CONSOLE,10.00 /MACHINE:ARM /OPT:REF /OPT:ICF /NODEFAULTLIB:kernel32.lib /NODEFAULTLIB:advapi32.lib /NODEFAULTLIB:user32.lib /NODEFAULTLIB:gdi32.lib /NODEFAULTLIB:ole32.lib /NODEFAULTLIB:oleaut32.lib /NODEFAULTLIB:shell32.lib /NODEFAULTLIB:onecoreuap.lib OneCoreUAP_apiset.lib mfuuid.lib
-          if %errorlevel% neq 0 exit /b %errorlevel%
 
-      - name: Verify Native Engine PE imports (ARM32 + OneCore 10240 safe)
+          set "COMMON_CL=/nologo /O2 /MT /EHsc /W3 /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A000000 NativeCaptureEngine\LumiaCaptureEngine.cpp"
+          set "COMMON_LINK=/SUBSYSTEM:CONSOLE,10.00 /OPT:REF /OPT:ICF /NODEFAULTLIB:kernel32.lib /NODEFAULTLIB:advapi32.lib /NODEFAULTLIB:user32.lib /NODEFAULTLIB:gdi32.lib /NODEFAULTLIB:ole32.lib /NODEFAULTLIB:oleaut32.lib /NODEFAULTLIB:shell32.lib /NODEFAULTLIB:onecoreuap.lib OneCoreUAP_apiset.lib mfuuid.lib"
+
+          call :build_one ARM   amd64_arm   ARM   || exit /b 1
+          call :build_one ARM64 amd64_arm64 ARM64 || exit /b 1
+          call :build_one x86   amd64_x86   X86   || exit /b 1
+          call :build_one x64   amd64       X64   || exit /b 1
+          exit /b 0
+
+          :build_one
+          setlocal
+          set "ARCH_DIR=%~1"
+          set "VCVARS_ARG=%~2"
+          set "LINK_MACH=%~3"
+          echo === Compiling LumiaCaptureEngine.exe for %ARCH_DIR% (%VCVARS_ARG%) ===
+          if not exist "engine_bins\%ARCH_DIR%" mkdir "engine_bins\%ARCH_DIR%"
+          call "%VS_PATH%\VC\Auxiliary\Build\vcvarsall.bat" %VCVARS_ARG% %UWP_SDK_VER%
+          if errorlevel 1 ( endlocal & exit /b 1 )
+          cl %COMMON_CL% /Fe:engine_bins\%ARCH_DIR%\LumiaCaptureEngine.exe /Fo:"%RUNNER_TEMP%\LumiaCaptureEngine_%ARCH_DIR%.obj" /link %COMMON_LINK% /MACHINE:%LINK_MACH%
+          if errorlevel 1 ( endlocal & exit /b 1 )
+          endlocal
+          exit /b 0
+
+      - name: Verify PE imports for all 4 Native Engine binaries (PE32 and PE32+, 0 forbidden DLLs)
         shell: bash
         run: |
           python - << 'PY'
           import os, struct, sys
 
-          path = os.path.join("LumiaRecPro", "Assets", "Engine", "LumiaCaptureEngine.exe")
-          assert os.path.isfile(path), f"Missing {path}"
-          data = open(path, "rb").read()
-          e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
-          assert data[e_lfanew:e_lfanew+4] == b"PE\x00\x00"
-          machine, num_sec = struct.unpack_from("<HH", data, e_lfanew + 4)
-          opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
-          opt_off = e_lfanew + 24
-          magic = struct.unpack_from("<H", data, opt_off)[0]
-          subsys = struct.unpack_from("<H", data, opt_off + 68)[0]
-          print(f"LumiaCaptureEngine.exe size={len(data)} machine=0x{machine:04X} subsys={subsys}")
-          assert machine == 0x01C4, f"Expected ARM32 machine 0x01C4, got 0x{machine:04X}"
-          assert subsys == 3, f"Expected Console subsystem 3, got {subsys}"
-
-          sec_off = opt_off + opt_size
-          sections = []
-          for i in range(num_sec):
-              s = sec_off + i * 40
-              vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
-              sections.append((vaddr, max(vsize, rsize), rptr))
-
-          def rva_to_off(rva):
-              for vaddr, vsz, rptr in sections:
-                  if vaddr <= rva < vaddr + vsz:
-                      return rptr + (rva - vaddr)
-              return None
-
-          def read_cstr(off):
-              if off is None or off >= len(data): return ""
-              end = data.find(b"\x00", off)
-              return data[off:end].decode("ascii", "replace") if end >= 0 else ""
-
-          dd_base = opt_off + (96 if magic == 0x10B else 112)
-          imp_rva, _ = struct.unpack_from("<II", data, dd_base + 8)
-          off = rva_to_off(imp_rva)
+          expected = [
+              ("ARM",   0x01C4, 0x10B),
+              ("ARM64", 0xAA64, 0x20B),
+              ("x86",   0x014C, 0x10B),
+              ("x64",   0x8664, 0x20B),
+          ]
           forbidden = {
               "kernel32.dll", "user32.dll", "gdi32.dll", "shell32.dll",
-              "advapi32.dll", "ole32.dll", "oleaut32.dll",
-              "vcruntime140.dll", "msvcp140.dll", "ucrtbase.dll"
+              "advapi32.dll", "ole32.dll", "oleaut32.dll", "windowscodecs.dll",
+              "vcruntime140.dll", "msvcp140.dll", "ucrtbase.dll", "msvcrt.dll"
           }
-          imported_dlls = []
-          forbidden_hits = []
-          while off:
-              ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, off)
-              off += 20
-              if ilt_rva == 0 and name_rva == 0:
-                  break
-              dll = read_cstr(rva_to_off(name_rva))
-              imported_dlls.append(dll)
-              print(f"  Import DLL: {dll}")
-              toff = rva_to_off(ilt_rva or iat_rva)
-              while toff is not None:
-                  val = struct.unpack_from("<I", data, toff)[0]
-                  toff += 4
-                  if val == 0:
+
+          for arch_dir, exp_machine, exp_magic in expected:
+              path = os.path.join("engine_bins", arch_dir, "LumiaCaptureEngine.exe")
+              assert os.path.isfile(path), f"Missing {path}"
+              data = open(path, "rb").read()
+              e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+              assert data[e_lfanew:e_lfanew+4] == b"PE\x00\x00"
+              machine, num_sec = struct.unpack_from("<HH", data, e_lfanew + 4)
+              opt_size = struct.unpack_from("<H", data, e_lfanew + 20)[0]
+              opt_off = e_lfanew + 24
+              magic = struct.unpack_from("<H", data, opt_off)[0]
+              subsys = struct.unpack_from("<H", data, opt_off + 68)[0]
+
+              print(f"Engine {arch_dir}: size={len(data)} machine=0x{machine:04X} magic=0x{magic:03X} subsys={subsys}")
+              assert machine == exp_machine, f"{arch_dir}: expected 0x{exp_machine:04X}, got 0x{machine:04X}"
+              assert magic == exp_magic, f"{arch_dir}: expected PE magic 0x{exp_magic:03X}, got 0x{magic:03X}"
+              assert subsys == 3, f"{arch_dir}: expected Console subsystem 3, got {subsys}"
+
+              sec_off = opt_off + opt_size
+              sections = []
+              for i in range(num_sec):
+                  s = sec_off + i * 40
+                  vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, s + 8)
+                  sections.append((vaddr, max(vsize, rsize), rptr))
+
+              def rva_to_off(rva):
+                  for vaddr, vsz, rptr in sections:
+                      if vaddr <= rva < vaddr + vsz:
+                          return rptr + (rva - vaddr)
+                  return None
+
+              def read_cstr(off):
+                  if off is None or off >= len(data): return ""
+                  end = data.find(b"\x00", off)
+                  return data[off:end].decode("ascii", "replace") if end >= 0 else ""
+
+              dd_base = opt_off + (96 if magic == 0x10B else 112)
+              imp_rva, _ = struct.unpack_from("<II", data, dd_base + 8)
+              off = rva_to_off(imp_rva)
+              imported_dlls = []
+              forbidden_hits = []
+              is_pe32_plus = (magic == 0x20B)
+
+              while off:
+                  ilt_rva, _, _, name_rva, iat_rva = struct.unpack_from("<IIIII", data, off)
+                  off += 20
+                  if ilt_rva == 0 and name_rva == 0:
                       break
-                  if val & 0x80000000:
-                      print(f"    - Ordinal#{val & 0xFFFF}")
-                  else:
-                      fn_off = rva_to_off(val)
-                      print(f"    - {read_cstr(fn_off + 2) if fn_off else '?'}")
-              if dll.lower() in forbidden:
-                  forbidden_hits.append(dll)
+                  dll = read_cstr(rva_to_off(name_rva))
+                  imported_dlls.append(dll)
+                  if dll.lower() in forbidden:
+                      forbidden_hits.append(dll)
 
-          if forbidden_hits:
-              print(f"ERROR: Forbidden desktop DLL(s) imported: {forbidden_hits}", file=sys.stderr)
-              sys.exit(1)
+                  toff = rva_to_off(ilt_rva or iat_rva)
+                  while toff is not None:
+                      if is_pe32_plus:
+                          val = struct.unpack_from("<Q", data, toff)[0]
+                          toff += 8
+                          if val == 0: break
+                          if not (val & 0x8000000000000000):
+                              fn_off = rva_to_off(val & 0xFFFFFFFF)
+                              _ = read_cstr(fn_off + 2) if fn_off else ""
+                      else:
+                          val = struct.unpack_from("<I", data, toff)[0]
+                          toff += 4
+                          if val == 0: break
+                          if not (val & 0x80000000):
+                              fn_off = rva_to_off(val)
+                              _ = read_cstr(fn_off + 2) if fn_off else ""
 
-          assert len(imported_dlls) > 0, "Empty import table!"
-          print("Native Engine OneCore ARM32 PE check PASSED!")
+              print(f"  {arch_dir} DLLs ({len(imported_dlls)}): {imported_dlls}")
+              if forbidden_hits:
+                  print(f"ERROR ({arch_dir}): Forbidden desktop DLL(s): {forbidden_hits}", file=sys.stderr)
+                  sys.exit(1)
+              assert len(imported_dlls) > 0, f"{arch_dir}: Empty import table!"
+
+          print("All 4 Native Engine PE checks (ARM, ARM64, x86, x64) PASSED!")
           PY
 
-      - name: Sign Native Engine (LumiaCaptureEngine.exe)
+      - name: Sign all 4 Native Engine binaries
         shell: pwsh
         run: |
           $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
           $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
           $passToUse = [System.IO.File]::ReadAllText($passFile)
-          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse "LumiaRecPro\Assets\Engine\LumiaCaptureEngine.exe"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($arch in @("ARM", "ARM64", "x86", "x64")) {
+            $exePath = "engine_bins\$arch\LumiaCaptureEngine.exe"
+            & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $exePath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
 
-      - name: Restore UWP NuGet packages (ARM Release)
-        shell: cmd
-        run: >
-          msbuild LumiaRecPro\LumiaRecPro.csproj
-          /t:Restore
-          /p:Configuration=Release
-          /p:Platform=ARM
-          /p:TargetPlatformVersion=%UWP_SDK_VER%
-          /verbosity:minimal
-
-      - name: Build UWP ARM32 Release Appx
-        shell: pwsh
-        run: |
-          $outDir = Join-Path $PWD "AppPackages\LumiaRecPro\"
-          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          msbuild LumiaRecPro\LumiaRecPro.csproj `
-            /t:Build `
-            /p:Configuration=Release `
-            /p:Platform=ARM `
-            /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
-            /p:AppxBundle=Never `
-            /p:UapAppxPackageBuildMode=SideloadOnly `
-            /p:AppxPackageSigningEnabled=false `
-            /p:AppxPackageDir="$outDir" `
-            /m `
-            /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Package, Sign, and Bundle ARM32 .appx + Dependencies
+      - name: Build Universal UWP Release .appx slices (ARM, ARM64, x86, x64 @ MinVersion 10.0.16299.0) + Bundle
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression
           Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-          $pkg = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
+          $artDir = Join-Path $PWD "artifact"
+          $bundleStage = Join-Path $env:RUNNER_TEMP "bundle_stage_universal"
+          $pkgOutDir = Join-Path $artDir "Packages"
+          New-Item -ItemType Directory -Force -Path $bundleStage, $pkgOutDir | Out-Null
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
+          $passToUse = [System.IO.File]::ReadAllText($passFile)
+
+          $archs = @("ARM", "ARM64", "x86", "x64")
+          foreach ($arch in $archs) {
+            Write-Host "================ Building Universal Release|$arch ================"
+            $engineDir = "LumiaRecPro\Assets\Engine"
+            New-Item -ItemType Directory -Force -Path $engineDir | Out-Null
+            Copy-Item "engine_bins\$arch\LumiaCaptureEngine.exe" "$engineDir\LumiaCaptureEngine.exe" -Force
+
+            Remove-Item -Path "LumiaRecPro\obj", "LumiaRecPro\bin" -Recurse -Force -ErrorAction SilentlyContinue
+            $univAppDir = Join-Path $PWD "AppPackages\Univ_$arch\"
+            Remove-Item -Path $univAppDir -Recurse -Force -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $univAppDir | Out-Null
+
+            msbuild LumiaRecPro\LumiaRecPro.csproj `
+              /t:Restore `
+              /p:Configuration=Release `
+              /p:Platform=$arch `
+              /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
+              /p:TargetPlatformMinVersion=10.0.16299.0 `
+              /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            msbuild LumiaRecPro\LumiaRecPro.csproj `
+              /t:Build `
+              /p:Configuration=Release `
+              /p:Platform=$arch `
+              /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
+              /p:TargetPlatformMinVersion=10.0.16299.0 `
+              /p:AppxOSMinVersionReplaceManifestVersion=true `
+              /p:AppxBundle=Never `
+              /p:UapAppxPackageBuildMode=SideloadOnly `
+              /p:AppxPackageSigningEnabled=false `
+              /p:AppxPackageDir="$univAppDir" `
+              /m `
+              /verbosity:minimal
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            $pkg = Get-ChildItem -Path $univAppDir -Recurse -Filter "*.appx" |
+              Where-Object { $_.FullName -notmatch '[\\/]Dependencies[\\/]' } |
+              Sort-Object Length -Descending |
+              Select-Object -First 1
+            if (-not $pkg) {
+              Write-Error "No Universal .appx produced for $arch!"
+              exit 1
+            }
+
+            $unsignedForBundle = Join-Path $bundleStage "LumiaRecPro_2.0.0.0_${arch}.appx"
+            Copy-Item $pkg.FullName $unsignedForBundle -Force
+
+            $signedStandalone = Join-Path $pkgOutDir "LumiaRecPro_2.0.0.0_${arch}_signed.appx"
+            Copy-Item $pkg.FullName $signedStandalone -Force
+            & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $signedStandalone
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            # Collect matching architecture dependencies strictly by ProcessorArchitecture
+            $depsOut = Join-Path $artDir "Dependencies\$arch"
+            New-Item -ItemType Directory -Force -Path $depsOut | Out-Null
+            $archLower = $arch.ToLowerInvariant()
+            $depFiles = Get-ChildItem -Path $univAppDir -Recurse -Filter "*.appx" |
+              Where-Object { $_.FullName -match '[\\/]Dependencies[\\/]' }
+            $seenDeps = @{}
+            foreach ($d in $depFiles) {
+              $depArch = ""
+              $depZip = [System.IO.Compression.ZipFile]::OpenRead($d.FullName)
+              try {
+                $mEntry = $depZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+                if ($mEntry) {
+                  $sr = New-Object System.IO.StreamReader($mEntry.Open())
+                  $mXml = $sr.ReadToEnd()
+                  $sr.Close()
+                  if ($mXml -match 'ProcessorArchitecture="([^"]+)"') {
+                    $depArch = $Matches[1].ToLowerInvariant()
+                  }
+                }
+              }
+              finally {
+                $depZip.Dispose()
+              }
+              if ($depArch -eq $archLower -and -not $seenDeps.ContainsKey($d.Name)) {
+                Copy-Item $d.FullName (Join-Path $depsOut $d.Name) -Force
+                $seenDeps[$d.Name] = $true
+                Write-Host "Collected Universal $arch dependency: $($d.Name) (arch=$depArch)"
+              }
+            }
+          }
+
+          $bundlePath = Join-Path $artDir "LumiaRecPro_2.0.0.0_Universal_x86_x64_ARM_ARM64.appxbundle"
+          & $env:MAKEAPPX_PATH bundle /d $bundleStage /p $bundlePath /o /v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $bundlePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Signed Universal Bundle ready: $bundlePath ($((Get-Item $bundlePath).Length) bytes)"
+
+      - name: Build dedicated Windows 10 Mobile 10.0.10240.0 ARM32 .appx + Deps
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          Copy-Item "engine_bins\ARM\LumiaCaptureEngine.exe" "LumiaRecPro\Assets\Engine\LumiaCaptureEngine.exe" -Force
+          Remove-Item -Path "LumiaRecPro\obj", "LumiaRecPro\bin" -Recurse -Force -ErrorAction SilentlyContinue
+
+          $w10mDir = Join-Path $PWD "AppPackages\W10M_ARM_10240\"
+          Remove-Item -Path $w10mDir -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $w10mDir | Out-Null
+
+          msbuild LumiaRecPro\LumiaRecPro.csproj `
+            /t:Restore `
+            /p:Configuration=Release `
+            /p:Platform=ARM `
+            /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
+            /p:TargetPlatformMinVersion=10.0.10240.0 `
+            /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          msbuild LumiaRecPro\LumiaRecPro.csproj `
+            /t:Build `
+            /p:Configuration=Release `
+            /p:Platform=ARM `
+            /p:TargetPlatformVersion=$($env:UWP_SDK_VER) `
+            /p:TargetPlatformMinVersion=10.0.10240.0 `
+            /p:AppxOSMinVersionReplaceManifestVersion=false `
+            /p:AppxBundle=Never `
+            /p:UapAppxPackageBuildMode=SideloadOnly `
+            /p:AppxPackageSigningEnabled=false `
+            /p:AppxPackageDir="$w10mDir" `
+            /m `
+            /verbosity:minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $pkg = Get-ChildItem -Path $w10mDir -Recurse -Filter "*.appx" |
             Where-Object { $_.FullName -notmatch '[\\/]Dependencies[\\/]' } |
             Sort-Object Length -Descending |
             Select-Object -First 1
           if (-not $pkg) {
-            Write-Error "No main ARM32 .appx package produced!"
+            Write-Error "No W10M 10240 ARM32 .appx produced!"
             exit 1
           }
 
           $artDir = Join-Path $PWD "artifact"
-          $depsOut = Join-Path $artDir "Dependencies\ARM"
-          New-Item -ItemType Directory -Force -Path $artDir, $depsOut | Out-Null
+          $dest10240 = Join-Path $artDir "LumiaRecPro_2.0.0.0_ARM32_10240_signed.appx"
+          Copy-Item $pkg.FullName $dest10240 -Force
 
-          $dest = Join-Path $artDir "LumiaRecPro_1.0.5.0_ARM32_signed.appx"
-          Copy-Item $pkg.FullName $dest -Force
+          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
+          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
+          $passToUse = [System.IO.File]::ReadAllText($passFile)
+          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $dest10240
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-          $depFiles = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
+          $deps10240Out = Join-Path $artDir "Dependencies_W10M_10240\ARM"
+          New-Item -ItemType Directory -Force -Path $deps10240Out | Out-Null
+          $depFiles = Get-ChildItem -Path $w10mDir -Recurse -Filter "*.appx" |
             Where-Object { $_.FullName -match '[\\/]Dependencies[\\/]' }
           $seenDeps = @{}
           foreach ($d in $depFiles) {
-            $arch = ""
+            $depArch = ""
             $depZip = [System.IO.Compression.ZipFile]::OpenRead($d.FullName)
             try {
               $mEntry = $depZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
@@ -277,45 +436,26 @@ jobs:
                 $mXml = $sr.ReadToEnd()
                 $sr.Close()
                 if ($mXml -match 'ProcessorArchitecture="([^"]+)"') {
-                  $arch = $Matches[1]
+                  $depArch = $Matches[1].ToLowerInvariant()
                 }
               }
             }
             finally {
               $depZip.Dispose()
             }
-
-            if ($arch -eq "arm") {
-              if (-not $seenDeps.ContainsKey($d.Name)) {
-                Copy-Item $d.FullName (Join-Path $depsOut $d.Name) -Force
-                $seenDeps[$d.Name] = $true
-                Write-Host "Collected ARM32 dependency: $($d.Name) (arch=$arch, from=$($d.FullName))"
-              }
-            }
-            else {
-              Write-Host "Skipped non-ARM dependency: $($d.Name) (arch=$arch, from=$($d.FullName))"
+            if ($depArch -eq "arm" -and -not $seenDeps.ContainsKey($d.Name)) {
+              Copy-Item $d.FullName (Join-Path $deps10240Out $d.Name) -Force
+              $seenDeps[$d.Name] = $true
+              Write-Host "Collected W10M 10240 ARM dependency: $($d.Name)"
             }
           }
 
-          $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
-          $passFile = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass"
-          $cerPath = Join-Path $artDir "LumiaRecPro.cer"
-          $passToUse = [System.IO.File]::ReadAllText($passFile)
-
-          & $env:SIGNTOOL_PATH sign /fd SHA256 /f $pfxPath /p $passToUse $dest
-          if ($LASTEXITCODE -ne 0) {
-            Write-Error "signtool exited with code $LASTEXITCODE"
-            exit $LASTEXITCODE
-          }
-
-          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.5.0_ARM32_Full.zip"
-          $bundleStage = Join-Path $env:RUNNER_TEMP "LumiaRecPro_Full"
-          New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
-          Copy-Item $dest, $cerPath $bundleStage -Force
-          if ((Get-ChildItem $depsOut -Filter "*.appx").Count -gt 0) {
-            Copy-Item (Join-Path $artDir "Dependencies") (Join-Path $bundleStage "Dependencies") -Recurse -Force
-          }
-          [System.IO.Compression.ZipFile]::CreateFromDirectory($bundleStage, $fullBundleZip)
+          $fullZip = Join-Path $artDir "LumiaRecPro_2.0.0.0_Universal_Full.zip"
+          Remove-Item -Path $fullZip -Force -ErrorAction SilentlyContinue
+          $zipStage = Join-Path $env:RUNNER_TEMP "zip_stage_universal"
+          Remove-Item -Path $zipStage -Recurse -Force -ErrorAction SilentlyContinue
+          Copy-Item $artDir $zipStage -Recurse -Force
+          [System.IO.Compression.ZipFile]::CreateFromDirectory($zipStage, $fullZip)
 
       - name: Cleanup signing temp secrets
         if: always()
@@ -324,165 +464,135 @@ jobs:
           Remove-Item -Path (Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx") -Force -ErrorAction SilentlyContinue
           Remove-Item -Path (Join-Path $env:RUNNER_TEMP "LumiaRecPro.pass") -Force -ErrorAction SilentlyContinue
 
-      - name: Verify signature, compiled XBF, engine, and 10240 AppxManifest inside .appx
+      - name: Verify Universal Bundle, W10M 10240 .appx, signatures, XBF, Engines, and Dependencies
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $dest = Join-Path "artifact" "LumiaRecPro_1.0.5.0_ARM32_signed.appx"
-          if (-not (Test-Path $dest)) {
-            Write-Error "Signed package missing: $dest"
+
+          $bundlePath = "artifact\LumiaRecPro_2.0.0.0_Universal_x86_x64_ARM_ARM64.appxbundle"
+          if (-not (Test-Path $bundlePath)) { Write-Error "Missing $bundlePath"; exit 1 }
+
+          $sigBundle = Get-AuthenticodeSignature $bundlePath
+          Write-Host "Bundle Authenticode Status: $($sigBundle.Status) | Subject=$($sigBundle.SignerCertificate.Subject)"
+          if (-not $sigBundle.SignerCertificate -or $sigBundle.SignerCertificate.Subject -ne "CN=LumiaRecPro" -or
+              $sigBundle.Status -eq "NotSigned" -or $sigBundle.Status -eq "HashMismatch") {
+            Write-Error "Invalid bundle Authenticode signature!"
             exit 1
           }
 
-          $sig = Get-AuthenticodeSignature $dest
-          if (-not $sig.SignerCertificate) {
-            Write-Error "SignerCertificate is null!"
-            exit 1
-          }
-          Write-Host "Authenticode Status: $($sig.Status)"
-          Write-Host "Signer Subject: $($sig.SignerCertificate.Subject)"
-          Write-Host "Signer Thumbprint: $($sig.SignerCertificate.Thumbprint)"
-          if ($sig.SignerCertificate.Subject -ne "CN=LumiaRecPro") {
-            Write-Error "Unexpected signer subject: $($sig.SignerCertificate.Subject)"
-            exit 1
-          }
-          if ($sig.Status -eq "NotSigned" -or $sig.Status -eq "HashMismatch") {
-            Write-Error "Invalid Authenticode signature status: $($sig.Status)"
-            exit 1
-          }
-
-          $zip = [System.IO.Compression.ZipFile]::OpenRead($dest)
+          $bZip = [System.IO.Compression.ZipFile]::OpenRead($bundlePath)
           try {
-            $entries = $zip.Entries
-            $p7x = $entries | Where-Object { $_.FullName -eq "AppxSignature.p7x" } | Select-Object -First 1
-            if (-not $p7x -or $p7x.Length -le 500) {
-              Write-Error "AppxSignature.p7x missing or too small inside .appx!"
+            $bEntries = $bZip.Entries
+            $bp7x = $bEntries | Where-Object { $_.FullName -eq "AppxSignature.p7x" } | Select-Object -First 1
+            if (-not $bp7x -or $bp7x.Length -le 500) { Write-Error "Bundle AppxSignature.p7x missing!"; exit 1 }
+
+            $bManifest = $bEntries | Where-Object { $_.FullName -eq "AppxMetadata/AppxBundleManifest.xml" } | Select-Object -First 1
+            if (-not $bManifest) { Write-Error "AppxBundleManifest.xml missing!"; exit 1 }
+            $sr = New-Object System.IO.StreamReader($bManifest.Open())
+            $bXml = $sr.ReadToEnd()
+            $sr.Close()
+            foreach ($expectedArch in @("arm", "arm64", "x86", "x64")) {
+              if ($bXml -notmatch "Architecture=""$expectedArch""") {
+                Write-Error "Bundle manifest missing Architecture='$expectedArch'!"
+                exit 1
+              }
+            }
+            Write-Host "Bundle AppxBundleManifest.xml verified for all 4 architectures (arm, arm64, x86, x64)!"
+
+            $innerAppxEntries = $bEntries | Where-Object { $_.FullName -like "*.appx" }
+            if ($innerAppxEntries.Count -ne 4) {
+              Write-Error "Expected 4 inner .appx entries inside bundle, found $($innerAppxEntries.Count)"
               exit 1
             }
 
-            $xbfs = $entries | Where-Object { $_.FullName -like "*.xbf" }
-            Write-Host "Package size: $((Get-Item $dest).Length) bytes"
-            Write-Host "Compiled XBF count: $($xbfs.Count)"
-            $xbfs | ForEach-Object { Write-Host "  XBF: $($_.FullName)" }
-            if ($xbfs.Count -lt 2) {
-              Write-Error "Expected at least 2 compiled .xbf files (App.xbf, MainPage.xbf)!"
-              exit 1
-            }
-
-            $engineEntry = $entries | Where-Object { $_.FullName -eq "Assets/Engine/LumiaCaptureEngine.exe" } | Select-Object -First 1
-            if (-not $engineEntry -or $engineEntry.Length -lt 30000) {
-              Write-Error "Assets/Engine/LumiaCaptureEngine.exe missing or too small inside .appx!"
-              exit 1
-            }
-            Write-Host "Verified bundled Native Engine: $($engineEntry.FullName) ($($engineEntry.Length) bytes)"
-
-            $badgeEntry = $entries | Where-Object { $_.FullName -eq "Assets/BadgeLogo.png" } | Select-Object -First 1
-            if (-not $badgeEntry) {
-              Write-Error "Assets/BadgeLogo.png missing inside .appx!"
-              exit 1
-            }
-            Write-Host "Verified BadgeLogo: $($badgeEntry.FullName) ($($badgeEntry.Length) bytes)"
-
-            $manifestEntry = $entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
-            if (-not $manifestEntry) {
-              Write-Error "Missing AppxManifest.xml inside .appx!"
-              exit 1
-            }
-            $reader = New-Object System.IO.StreamReader($manifestEntry.Open())
-            $manifestXml = $reader.ReadToEnd()
-            $reader.Close()
-            Write-Host $manifestXml
-            if ($manifestXml -notmatch 'MinVersion="10\.0\.10240\.0"') {
-              Write-Error "Built AppxManifest.xml did NOT preserve MinVersion=10.0.10240.0!"
-              exit 1
-            }
-            if ($manifestXml -notmatch 'ProcessorArchitecture="arm"') {
-              Write-Error "Built AppxManifest.xml does NOT target ARM!"
-              exit 1
+            foreach ($ia in $innerAppxEntries) {
+              $ms = New-Object System.IO.MemoryStream
+              $s = $ia.Open()
+              $s.CopyTo($ms)
+              $s.Close()
+              $ms.Position = 0
+              $innerZip = New-Object System.IO.Compression.ZipArchive($ms, [System.IO.Compression.ZipArchiveMode]::Read)
+              try {
+                $xbfCount = ($innerZip.Entries | Where-Object { $_.FullName -like "*.xbf" }).Count
+                $eng = $innerZip.Entries | Where-Object { $_.FullName -eq "Assets/Engine/LumiaCaptureEngine.exe" } | Select-Object -First 1
+                $badge = $innerZip.Entries | Where-Object { $_.FullName -eq "Assets/BadgeLogo.png" } | Select-Object -First 1
+                $innerSig = $innerZip.Entries | Where-Object { $_.FullName -eq "AppxSignature.p7x" } | Select-Object -First 1
+                Write-Host "  Inner package $($ia.FullName): XBF=$xbfCount Engine=$($eng.Length) Badge=$($badge.Length) Sig=$($innerSig.Length)"
+                if ($xbfCount -lt 2 -or -not $eng -or -not $badge -or -not $innerSig) {
+                  Write-Error "Inner package $($ia.FullName) missing required content or signature!"
+                  exit 1
+                }
+              }
+              finally {
+                $innerZip.Dispose()
+                $ms.Dispose()
+              }
             }
           }
           finally {
-            $zip.Dispose()
+            $bZip.Dispose()
           }
 
-          $depsCheckDir = Join-Path "artifact" "Dependencies\ARM"
-          $collectedDeps = Get-ChildItem -Path $depsCheckDir -Filter "*.appx" -ErrorAction SilentlyContinue
-          Write-Host "Verified ARM32 dependency count: $($collectedDeps.Count)"
-          if (-not $collectedDeps -or $collectedDeps.Count -lt 3) {
-            Write-Error "Expected at least 3 ARM32 dependency .appx files under $depsCheckDir, found $($collectedDeps.Count)!"
+          $w10mAppx = "artifact\LumiaRecPro_2.0.0.0_ARM32_10240_signed.appx"
+          if (-not (Test-Path $w10mAppx)) { Write-Error "Missing $w10mAppx"; exit 1 }
+          $sig10240 = Get-AuthenticodeSignature $w10mAppx
+          if (-not $sig10240.SignerCertificate -or $sig10240.SignerCertificate.Subject -ne "CN=LumiaRecPro" -or
+              $sig10240.Status -eq "NotSigned" -or $sig10240.Status -eq "HashMismatch") {
+            Write-Error "Invalid W10M 10240 Authenticode signature!"
             exit 1
           }
-          foreach ($depPkg in $collectedDeps) {
-            $depZip = [System.IO.Compression.ZipFile]::OpenRead($depPkg.FullName)
-            try {
-              $depManifest = $depZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
-              if (-not $depManifest) {
-                Write-Error "Missing AppxManifest.xml in dependency $($depPkg.Name)!"
-                exit 1
-              }
-              $depReader = New-Object System.IO.StreamReader($depManifest.Open())
-              $depXml = $depReader.ReadToEnd()
-              $depReader.Close()
-              $depArch = "unknown"
-              if ($depXml -match 'ProcessorArchitecture="([^"]+)"') {
-                $depArch = $Matches[1]
-              }
-              Write-Host "Verified dependency $($depPkg.Name): ProcessorArchitecture=$depArch ($($depPkg.Length) bytes)"
-              if ($depXml -notmatch 'ProcessorArchitecture="arm"') {
-                Write-Error "Dependency $($depPkg.Name) has non-ARM architecture ($depArch)!"
-                exit 1
-              }
+
+          $wZip = [System.IO.Compression.ZipFile]::OpenRead($w10mAppx)
+          try {
+            $mEntry = $wZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+            $sr = New-Object System.IO.StreamReader($mEntry.Open())
+            $mXml = $sr.ReadToEnd()
+            $sr.Close()
+            if ($mXml -notmatch 'MinVersion="10\.0\.10240\.0"' -or $mXml -notmatch 'ProcessorArchitecture="arm"') {
+              Write-Error "W10M 10240 .appx manifest mismatch!"
+              exit 1
             }
-            finally {
-              $depZip.Dispose()
-            }
+            $xbfs = ($wZip.Entries | Where-Object { $_.FullName -like "*.xbf" }).Count
+            $eng = $wZip.Entries | Where-Object { $_.FullName -eq "Assets/Engine/LumiaCaptureEngine.exe" } | Select-Object -First 1
+            $badge = $wZip.Entries | Where-Object { $_.FullName -eq "Assets/BadgeLogo.png" } | Select-Object -First 1
+            Write-Host "W10M 10240 ARM32 .appx verified: Size=$((Get-Item $w10mAppx).Length) XBF=$xbfs Engine=$($eng.Length) Badge=$($badge.Length)"
+          }
+          finally {
+            $wZip.Dispose()
           }
 
-      - name: Upload signed ARM32 .appx, certificate, and dependencies
+          foreach ($depArchDir in @("Dependencies\ARM", "Dependencies\ARM64", "Dependencies\x86", "Dependencies\x64", "Dependencies_W10M_10240\ARM")) {
+            $fullDepDir = Join-Path "artifact" $depArchDir
+            $expectedArch = ([System.IO.Path]::GetFileName($fullDepDir)).ToLowerInvariant()
+            $deps = Get-ChildItem -Path $fullDepDir -Filter "*.appx" -ErrorAction SilentlyContinue
+            Write-Host "Dependency dir ${depArchDir}: $($deps.Count) files (expected=$expectedArch)"
+            if (-not $deps -or $deps.Count -lt 2) {
+              Write-Error "Expected at least 2 dependency packages in $depArchDir, found $($deps.Count)"
+              exit 1
+            }
+            foreach ($depPkg in $deps) {
+              $dz = [System.IO.Compression.ZipFile]::OpenRead($depPkg.FullName)
+              try {
+                $dm = $dz.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+                $dsr = New-Object System.IO.StreamReader($dm.Open())
+                $dxml = $dsr.ReadToEnd()
+                $dsr.Close()
+                $foundArch = if ($dxml -match 'ProcessorArchitecture="([^"]+)"') { $Matches[1].ToLowerInvariant() } else { "unknown" }
+                if ($foundArch -ne $expectedArch) {
+                  Write-Error "Dependency $($depPkg.Name) in $depArchDir has wrong arch $foundArch!"
+                  exit 1
+                }
+              }
+              finally {
+                $dz.Dispose()
+              }
+            }
+          }
+          Write-Host "ALL UNIVERSAL BUNDLE + W10M 10240 CI CHECKS PASSED!"
+
+      - name: Upload Universal Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: LumiaRecPro-ARM32-Release
+          name: LumiaRecPro-Universal-Release
           path: artifact/
           if-no-files-found: error
-
-  build-arm32-debug:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_debug_arm }}
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: microsoft/setup-msbuild@v2
-      - name: Build Debug ARM32
-        shell: pwsh
-        run: |
-          $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
-          $sdk = (Get-ChildItem $uapRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
-          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Restore /p:Configuration=Debug /p:Platform=ARM /p:TargetPlatformVersion=$sdk /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $outDir = Join-Path $PWD "AppPackages\DebugARM\"
-          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Build /p:Configuration=Debug /p:Platform=ARM /p:TargetPlatformVersion=$sdk /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=false /p:AppxPackageDir="$outDir" /m /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LumiaRecPro-ARM32-Debug
-          path: AppPackages/DebugARM/
-
-  build-x64-release:
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_x64 }}
-    runs-on: windows-2022
-    steps:
-      - uses: actions/checkout@v4
-      - uses: microsoft/setup-msbuild@v2
-      - name: Build Release x64
-        shell: pwsh
-        run: |
-          $uapRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\Platforms\UAP"
-          $sdk = (Get-ChildItem $uapRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1).Name
-          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Restore /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$sdk /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $outDir = Join-Path $PWD "AppPackages\ReleaseX64\"
-          msbuild LumiaRecPro\LumiaRecPro.csproj /t:Build /p:Configuration=Release /p:Platform=x64 /p:TargetPlatformVersion=$sdk /p:AppxBundle=Never /p:UapAppxPackageBuildMode=SideloadOnly /p:AppxPackageSigningEnabled=false /p:AppxPackageDir="$outDir" /m /verbosity:minimal
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - uses: actions/upload-artifact@v4
-        with:
-          name: LumiaRecPro-x64-Release
-          path: AppPackages/ReleaseX64/

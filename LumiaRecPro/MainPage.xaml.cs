@@ -706,6 +706,7 @@ namespace LumiaRecPro
             {
                 _settings.CaptureMode = (CaptureEngineMode)val;
                 ApplySettingsAndSave();
+                var unused = RunDiagnosticsAsync(true);
             }
         }
 
@@ -1187,6 +1188,43 @@ namespace LumiaRecPro
         {
             if (_isDiagnosticsRunning)
             {
+                return;
+            }
+
+            CaptureEngineMode effectiveMode = _session.ResolveEffectiveEngineMode(_settings);
+            if (silent &&
+                (effectiveMode == CaptureEngineMode.WindowsGraphicsCapture ||
+                 effectiveMode == CaptureEngineMode.MixedRealityCamera))
+            {
+                LoopbackCommandBox.Text = _session.Telnet.GetLoopbackExemptionCommand();
+                CmdSetupBanner.Visibility = Visibility.Collapsed;
+                _isCmdReady = true;
+
+                string devName = PlatformHelper.GetFriendlyDeviceName();
+                string archName = PlatformHelper.GetProcessorArchitectureName();
+                string statusPill = PlatformHelper.IsHolographic
+                    ? "HoloLens MRC"
+                    : (PlatformHelper.IsXbox
+                        ? "Xbox готов"
+                        : (effectiveMode == CaptureEngineMode.MixedRealityCamera ? "Камера / VR" : "ПК 60 FPS готов"));
+
+                HeaderStatusText.Text = statusPill;
+                HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+
+                DiagTelnetText.Text = "Не требуется (" + devName + ")";
+                DiagTelnetText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                DiagScreenCapText.Text = PlatformHelper.IsWindowsGraphicsCaptureSupported() ? "WGC 60 FPS" : "MediaCapture";
+                DiagScreenCapText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                if (DiagEngineText != null)
+                {
+                    DiagEngineText.Text = "Активен (" + archName + ")";
+                    DiagEngineText.Foreground = new SolidColorBrush(Color.FromArgb(255, 0, 230, 118));
+                }
+                DiagDetailsText.Text = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Платформа: {0} ({1}) • Взлом/CMD не нужен. Мост CMD Injector нужен только на Windows 10 Mobile.",
+                    devName,
+                    archName);
                 return;
             }
 

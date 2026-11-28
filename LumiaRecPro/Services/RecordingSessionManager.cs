@@ -2,12 +2,15 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LumiaRecPro.Models;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.ExtendedExecution;
+using Windows.Devices.Enumeration;
+using Windows.Graphics.Capture;
 using Windows.Storage;
 using Windows.System.Display;
 using Windows.UI.Core;
@@ -34,11 +37,22 @@ namespace LumiaRecPro.Services
 
         public static readonly RecordingSessionManager Instance = new RecordingSessionManager();
 
+        private enum ActiveSessionBackend
+        {
+            None = 0,
+            WindowsGraphicsCapture = 1,
+            MixedRealityCamera = 2,
+            CmdNativeEngine = 3,
+            CmdLegacyBatch = 4
+        }
+
         private readonly TelnetBridgeClient _telnet = new TelnetBridgeClient();
         private readonly AudioCueService _cueService = new AudioCueService();
         private readonly AudioRecorderService _audioRecorder = new AudioRecorderService();
         private readonly VideoEncoderService _encoder = new VideoEncoderService();
         private readonly VideoLibraryService _library = new VideoLibraryService();
+        private readonly MixedRealityCaptureService _mrcService = new MixedRealityCaptureService();
+        private WindowsGraphicsCaptureService _wgcService;
 
         private CoreDispatcher _dispatcher;
         private DispatcherTimer _telemetryTimer;
@@ -49,6 +63,7 @@ namespace LumiaRecPro.Services
         private PersistentTelnetSession _captureTelnetSession;
 
         private RecorderState _state = RecorderState.Idle;
+        private ActiveSessionBackend _activeBackend = ActiveSessionBackend.None;
         private RecorderSettings _activeSettings;
         private StorageFolder _sessionFolder;
         private DateTime _recordStartUtc;
@@ -338,6 +353,81 @@ namespace LumiaRecPro.Services
             var ignored = DispatchAsync(() => TelemetryTimer_Tick(null, null));
         }
 
+        public CaptureEngineMode ResolveEffectiveEngineMode(RecorderSettings settings)
+        {
+            CaptureEngineMode selected = settings != null ? settings.CaptureMode : CaptureEngineMode.Auto;
+            if (selected != CaptureEngineMode.Auto)
+            {
+                return selected;
+            }
+
+            if (PlatformHelper.IsMobile)
+            {
+                return CaptureEngineMode.NativeGpuH264;
+            }
+            if (PlatformHelper.IsHolographic)
+            {
+                return CaptureEngineMode.MixedRealityCamera;
+            }
+            if (PlatformHelper.IsWindowsGraphicsCaptureSupported())
+            {
+                return CaptureEngineMode.WindowsGraphicsCapture;
+            }
+            if (PlatformHelper.IsXbox)
+            {
+                return CaptureEngineMode.MixedRealityCamera;
+            }
+            return CaptureEngineMode.NativeGpuH264;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private WindowsGraphicsCaptureService GetOrCreateWgcService()
+        {
+            if (_wgcService == null)
+            {
+                _wgcService = new WindowsGraphicsCaptureService();
+            }
+            return _wgcService;
+        }
+
+        private async Task<bool> RunCountdownAsync()
+        {
+            if (_activeSettings == null || _activeSettings.CountdownSeconds <= 0)
+            {
+                return true;
+            }
+
+            _state = RecorderState.Countdown;
+            _countdownCts = new CancellationTokenSource();
+            try
+            {
+                for (int sec = _activeSettings.CountdownSeconds; sec > 0; sec--)
+                {
+                    _countdownCts.Token.ThrowIfCancellationRequested();
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Countdown,
+                        CountdownRemaining = sec,
+                        StatusMessage = string.Format(CultureInfo.InvariantCulture, "Старт через {0}...", sec)
+                    });
+                    await _cueService.PlayCueAsync(AudioCueKind.CountdownTick, _activeSettings.EnableSoundCues);
+                    await Task.Delay(1000, _countdownCts.Token);
+                }
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
+                _state = RecorderState.Idle;
+                EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Отсчёт отменён" });
+                return false;
+            }
+            finally
+            {
+                _countdownCts.Dispose();
+                _countdownCts = null;
+            }
+        }
+
         public async Task<bool> StartRecordingAsync(RecorderSettings settings)
         {
             if (_state != RecorderState.Idle && _state != RecorderState.Error)
@@ -348,6 +438,8 @@ namespace LumiaRecPro.Services
             _activeSettings = settings != null ? settings.Clone() : RecorderSettings.Load();
             _autoStopTriggered = false;
             _isStopping = false;
+            _isNativeEngineSession = false;
+            _activeBackend = ActiveSessionBackend.None;
             _countedFrameNames.Clear();
             _cachedFrameBytes = 0;
             _telemetryTickCount = 0;
@@ -355,12 +447,22 @@ namespace LumiaRecPro.Services
             _cachedNativeFps = 0;
             _cachedNativeMb = 0;
             _cachedNativeResText = _activeSettings.GetResolutionLabel();
-            _cachedNativeTierText = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Legacy";
+            _cachedNativeTierText = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Auto";
             _lastPolledNativeFrames = -1;
             _lastPolledStatusModified = DateTimeOffset.MinValue;
             _staleStatusTicks = 0;
 
-            // Step 1: Verify CMD Injector connectivity.
+            CaptureEngineMode effectiveMode = ResolveEffectiveEngineMode(_activeSettings);
+            if (effectiveMode == CaptureEngineMode.WindowsGraphicsCapture)
+            {
+                return await StartWgcFlowAsync();
+            }
+            if (effectiveMode == CaptureEngineMode.MixedRealityCamera)
+            {
+                return await StartMixedRealityFlowAsync();
+            }
+
+            // Step 1: Verify CMD Injector connectivity for Windows 10 Mobile / CMD mode.
             DiagnosticResult diag = await _telnet.TestAndDiagnoseAsync(
                 _activeSettings.TelnetHost,
                 _activeSettings.TelnetPort,
@@ -388,7 +490,7 @@ namespace LumiaRecPro.Services
                 _activeSettings.ScreenCapturePath = diag.ResolvedScreenCapturePath;
             }
 
-            bool wantNativeEngine = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264;
+            bool wantNativeEngine = effectiveMode == CaptureEngineMode.NativeGpuH264;
             string engineExePath = null;
             if (wantNativeEngine)
             {
@@ -413,37 +515,12 @@ namespace LumiaRecPro.Services
                 return false;
             }
 
+            _cachedNativeTierText = wantNativeEngine ? "GPU" : "Legacy";
+
             // Step 2: Optional countdown with audio ticks.
-            if (_activeSettings.CountdownSeconds > 0)
+            if (!await RunCountdownAsync())
             {
-                _state = RecorderState.Countdown;
-                _countdownCts = new CancellationTokenSource();
-                try
-                {
-                    for (int sec = _activeSettings.CountdownSeconds; sec > 0; sec--)
-                    {
-                        _countdownCts.Token.ThrowIfCancellationRequested();
-                        EmitTelemetry(new CaptureTelemetry
-                        {
-                            State = RecorderState.Countdown,
-                            CountdownRemaining = sec,
-                            StatusMessage = string.Format(CultureInfo.InvariantCulture, "Старт через {0}...", sec)
-                        });
-                        await _cueService.PlayCueAsync(AudioCueKind.CountdownTick, _activeSettings.EnableSoundCues);
-                        await Task.Delay(1000, _countdownCts.Token);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    _state = RecorderState.Idle;
-                    EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Отсчёт отменён" });
-                    return false;
-                }
-                finally
-                {
-                    _countdownCts.Dispose();
-                    _countdownCts = null;
-                }
+                return false;
             }
 
             // Step 3: Prepare clean CaptureSession folder, ExtendedExecution, DisplayRequest, audio & capture.
@@ -470,6 +547,7 @@ namespace LumiaRecPro.Services
                 if (wantNativeEngine)
                 {
                     _isNativeEngineSession = true;
+                    _activeBackend = ActiveSessionBackend.CmdNativeEngine;
                     string rawMp4Path = Path.Combine(_sessionFolder.Path, RawVideoFileName);
                     string statusPath = Path.Combine(_sessionFolder.Path, EngineStatusFileName);
                     string stopFlagPath = Path.Combine(_sessionFolder.Path, "stop.flag");
@@ -557,7 +635,6 @@ namespace LumiaRecPro.Services
                     bool isDetached = string.Equals(ParseKeyValue(detachText, "detached"), "1", StringComparison.Ordinal);
                     if (isDetached)
                     {
-                        // Verified detach: close launcher telnet socket so minimizing/exiting keeps recording alive.
                         await CloseCaptureTelnetSessionAsync();
                         await Task.Delay(350);
 
@@ -584,6 +661,7 @@ namespace LumiaRecPro.Services
                 else
                 {
                     _isNativeEngineSession = false;
+                    _activeBackend = ActiveSessionBackend.CmdLegacyBatch;
                     StorageFile batchFile = await WriteLegacyCaptureBatchAsync(_sessionFolder, _activeSettings);
                     string helperExe = await EnsureNativeEngineDeployedAsync();
                     bool usedDetachHelper = !string.IsNullOrEmpty(helperExe);
@@ -681,6 +759,200 @@ namespace LumiaRecPro.Services
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private async Task<bool> StartWgcFlowAsync()
+        {
+            if (!PlatformHelper.IsWindowsGraphicsCaptureSupported())
+            {
+                string msg = PlatformHelper.IsXbox
+                    ? "Системный захват экрана Windows.Graphics.Capture не поддерживается песочницей Xbox для других игр (на Xbox системную запись игр делает Xbox Game DVR — кнопка Xbox -> Начать запись). Для записи через LumiaRec Pro на Xbox выбери режим «Mixed Reality / Камера» с USB-картой захвата."
+                    : "Windows.Graphics.Capture доступен на Windows 10 (1803+) / 11 для ПК и Mixed Reality. Для старых систем выбери режим Lumia CMD или Камера.";
+                EmitError(msg);
+                return false;
+            }
+
+            GraphicsCaptureItem item = null;
+            try
+            {
+                WindowsGraphicsCaptureService wgc = GetOrCreateWgcService();
+                item = await wgc.PickCaptureItemAsync();
+            }
+            catch (Exception ex)
+            {
+                EmitError("Не удалось открыть выбор экрана/окна Windows: " + ex.Message);
+                return false;
+            }
+
+            if (item == null)
+            {
+                EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Выбор экрана отменён" });
+                return false;
+            }
+
+            if (!await RunCountdownAsync())
+            {
+                return false;
+            }
+
+            try
+            {
+                _sessionFolder = await ApplicationData.Current.LocalFolder.CreateFolderAsync(
+                    SessionFolderName,
+                    CreationCollisionOption.ReplaceExisting);
+
+                await AcquireBackgroundResourcesAsync();
+
+                bool shouldRecordMic = _activeSettings.RecordMicrophone && Math.Abs(_activeSettings.SpeedMultiplier - 1.0) < 0.01;
+                bool audioOk = false;
+                if (shouldRecordMic)
+                {
+                    audioOk = await _audioRecorder.StartAsync(_sessionFolder, _activeSettings.AudioQuality);
+                }
+
+                await _cueService.PlayCueAsync(AudioCueKind.RecordStart, _activeSettings.EnableSoundCues);
+
+                WindowsGraphicsCaptureService wgc = GetOrCreateWgcService();
+                bool started = await wgc.StartAsync(item, _sessionFolder, _activeSettings, OnWgcClosedUnexpectedly);
+                if (!started)
+                {
+                    throw new InvalidOperationException("Не удалось запустить Windows Graphics Capture.");
+                }
+
+                _activeBackend = ActiveSessionBackend.WindowsGraphicsCapture;
+                _recordStartUtc = DateTime.UtcNow;
+                _state = RecorderState.Recording;
+
+                if (_activeSettings.ShowNotifications)
+                {
+                    ToastNotificationHelper.ShowRecordingToast(_activeSettings.GetSummaryText());
+                }
+                else
+                {
+                    ToastNotificationHelper.UpdateRecordingBadge(true);
+                }
+
+                if (_telemetryTimer != null)
+                {
+                    _telemetryTimer.Start();
+                }
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Recording,
+                    Elapsed = TimeSpan.Zero,
+                    FrameCount = 0,
+                    EffectiveFps = 0.0,
+                    BufferMegabytes = 0.0,
+                    IsAudioRecording = audioOk,
+                    IsBackgroundActive = _extSession != null,
+                    ActiveResolutionText = wgc.ActiveResolutionText,
+                    EngineTierText = "WGC GPU",
+                    StatusMessage = "Запись экрана Windows (" + item.DisplayName + ")..."
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка запуска WGC-захвата", ex);
+                await CleanupFailedStartAsync();
+                EmitError("Не удалось запустить захват экрана Windows: " + ex.Message);
+                return false;
+            }
+        }
+
+        private void OnWgcClosedUnexpectedly()
+        {
+            if (_state == RecorderState.Recording && !_isStopping)
+            {
+                var ignored = DispatchAsync(async () =>
+                {
+                    AppLogger.Info("Захватываемое окно/монитор закрыто, финализируем MP4...");
+                    await StopRecordingAsync();
+                });
+            }
+        }
+
+        private async Task<bool> StartMixedRealityFlowAsync()
+        {
+            try
+            {
+                DeviceInformationCollection devs = await DeviceInformation.FindAllAsync(DeviceClass.VideoCapture);
+                if (devs == null || devs.Count == 0)
+                {
+                    string hint = PlatformHelper.IsXbox
+                        ? "Видеоустройство / USB-карта захвата не найдена на Xbox. Подключи USB-камеру/карту захвата или используй встроенный Xbox Game DVR для записи игр."
+                        : "Камера, HoloLens MRC или USB-карта захвата не найдена.";
+                    EmitError(hint);
+                    return false;
+                }
+            }
+            catch (Exception ex)
+            {
+                EmitError("Не удалось проверить видеоустройства: " + ex.Message);
+                return false;
+            }
+
+            if (!await RunCountdownAsync())
+            {
+                return false;
+            }
+
+            try
+            {
+                await AcquireBackgroundResourcesAsync();
+                await _cueService.PlayCueAsync(AudioCueKind.RecordStart, _activeSettings.EnableSoundCues);
+
+                StorageFolder videosFolder = await _library.GetOrCreateVideosFolderAsync();
+                bool ok = await _mrcService.StartAsync(videosFolder, _activeSettings);
+                if (!ok)
+                {
+                    throw new InvalidOperationException("Не удалось запустить MediaCapture.");
+                }
+
+                _activeBackend = ActiveSessionBackend.MixedRealityCamera;
+                _recordStartUtc = DateTime.UtcNow;
+                _state = RecorderState.Recording;
+
+                if (_activeSettings.ShowNotifications)
+                {
+                    ToastNotificationHelper.ShowRecordingToast(_activeSettings.GetSummaryText());
+                }
+                else
+                {
+                    ToastNotificationHelper.UpdateRecordingBadge(true);
+                }
+
+                if (_telemetryTimer != null)
+                {
+                    _telemetryTimer.Start();
+                }
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Recording,
+                    Elapsed = TimeSpan.Zero,
+                    FrameCount = 0,
+                    EffectiveFps = _activeSettings.TargetFps,
+                    BufferMegabytes = 0.0,
+                    IsAudioRecording = _activeSettings.RecordMicrophone,
+                    IsBackgroundActive = _extSession != null,
+                    ActiveResolutionText = _mrcService.ActiveResolutionText,
+                    EngineTierText = _mrcService.ActiveModeLabel,
+                    StatusMessage = "Запись (" + _mrcService.ActiveModeLabel + ")..."
+                });
+
+                return true;
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка запуска Mixed Reality / Камеры", ex);
+                await CleanupFailedStartAsync();
+                EmitError("Не удалось запустить запись камеры/MRC: " + ex.Message);
+                return false;
+            }
+        }
+
         public async Task StopRecordingAsync()
         {
             if (_state == RecorderState.Countdown)
@@ -708,7 +980,11 @@ namespace LumiaRecPro.Services
             {
                 State = RecorderState.Stopping,
                 Elapsed = recordedDuration,
-                StatusMessage = _isNativeEngineSession ? "Завершение видеопотока H.264..." : "Завершение захвата кадров..."
+                StatusMessage = _activeBackend == ActiveSessionBackend.WindowsGraphicsCapture
+                    ? "Сохранение видео с экрана Windows..."
+                    : (_activeBackend == ActiveSessionBackend.MixedRealityCamera
+                        ? "Завершение камеры / Mixed Reality..."
+                        : (_isNativeEngineSession ? "Завершение видеопотока H.264..." : "Завершение захвата кадров..."))
             });
 
             ToastNotificationHelper.ClearRecordingToast();
@@ -716,6 +992,18 @@ namespace LumiaRecPro.Services
             if (_activeSettings != null)
             {
                 await _cueService.PlayCueAsync(AudioCueKind.RecordStop, _activeSettings.EnableSoundCues);
+            }
+
+            if (_activeBackend == ActiveSessionBackend.WindowsGraphicsCapture)
+            {
+                await StopAndSaveWgcSessionAsync(recordedDuration);
+                return;
+            }
+
+            if (_activeBackend == ActiveSessionBackend.MixedRealityCamera)
+            {
+                await StopAndSaveMrcSessionAsync(recordedDuration);
+                return;
             }
 
             if (_isNativeEngineSession)
@@ -750,6 +1038,147 @@ namespace LumiaRecPro.Services
 
             await CloseCaptureTelnetSessionAsync();
             await EncodeCurrentSessionAsync(audioFile, recordedDuration);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private async Task StopAndSaveWgcSessionAsync(TimeSpan recordedDuration)
+        {
+            _state = RecorderState.Encoding;
+            _encodingCts = new CancellationTokenSource();
+            try
+            {
+                WindowsGraphicsCaptureService wgc = GetOrCreateWgcService();
+                StorageFile videoFile = await wgc.StopAsync();
+                StorageFile audioFile = await _audioRecorder.StopAsync();
+
+                if (videoFile == null)
+                {
+                    throw new InvalidOperationException("Windows Graphics Capture не создал видеофайл.");
+                }
+
+                StorageFolder videosFolder = await _library.GetOrCreateVideosFolderAsync();
+                StorageFile resultFile = null;
+
+                if (audioFile != null)
+                {
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Encoding,
+                        Elapsed = recordedDuration,
+                        EncodingProgress = 35.0,
+                        StatusMessage = "Склейка звука с экраном Windows..."
+                    });
+
+                    var progress = new Progress<double>(pct =>
+                    {
+                        EmitTelemetry(new CaptureTelemetry
+                        {
+                            State = RecorderState.Encoding,
+                            Elapsed = recordedDuration,
+                            EncodingProgress = pct,
+                            StatusMessage = string.Format(CultureInfo.InvariantCulture, "Сохранение MP4... {0:0}%", pct)
+                        });
+                    });
+
+                    try
+                    {
+                        resultFile = await _encoder.MergeVideoAndAudioAsync(
+                            videoFile,
+                            audioFile,
+                            videosFolder,
+                            _activeSettings ?? RecorderSettings.Load(),
+                            progress,
+                            _encodingCts.Token);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch (Exception mergeEx)
+                    {
+                        AppLogger.Warn("Ошибка склейки аудио WGC (" + mergeEx.Message + "), сохраняем видеопоток напрямую.");
+                        resultFile = await _encoder.SaveReadyMp4Async(videoFile, videosFolder);
+                    }
+                }
+                else
+                {
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Encoding,
+                        Elapsed = recordedDuration,
+                        EncodingProgress = 85.0,
+                        StatusMessage = "Сохранение MP4 в Галерею..."
+                    });
+                    resultFile = await _encoder.SaveReadyMp4Async(videoFile, videosFolder);
+                }
+
+                if (_activeSettings == null || _activeSettings.AutoCleanupTempFrames)
+                {
+                    await DiscardPendingSessionAsync();
+                }
+
+                BasicPropertiesInfo(resultFile, recordedDuration);
+                var completedHandler = RecordingCompleted;
+                if (completedHandler != null)
+                {
+                    await DispatchAsync(() => completedHandler(this, resultFile));
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                AppLogger.Warn("Сохранение WGC-записи отменено.");
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка сохранения WGC-записи", ex);
+                EmitError(ex.Message);
+            }
+            finally
+            {
+                if (_encodingCts != null)
+                {
+                    _encodingCts.Dispose();
+                    _encodingCts = null;
+                }
+                ReleaseBackgroundResources();
+                _isStopping = false;
+                _activeBackend = ActiveSessionBackend.None;
+                _state = RecorderState.Idle;
+                EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
+            }
+        }
+
+        private async Task StopAndSaveMrcSessionAsync(TimeSpan recordedDuration)
+        {
+            _state = RecorderState.Stopping;
+            try
+            {
+                StorageFile saved = await _mrcService.StopAsync();
+                if (saved == null)
+                {
+                    throw new InvalidOperationException("Не удалось сохранить видео из MediaCapture.");
+                }
+
+                BasicPropertiesInfo(saved, recordedDuration);
+                var completedHandler = RecordingCompleted;
+                if (completedHandler != null)
+                {
+                    await DispatchAsync(() => completedHandler(this, saved));
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Error("Ошибка остановки камеры/MRC", ex);
+                EmitError(ex.Message);
+            }
+            finally
+            {
+                ReleaseBackgroundResources();
+                _isStopping = false;
+                _activeBackend = ActiveSessionBackend.None;
+                _state = RecorderState.Idle;
+                EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
+            }
         }
 
         private async Task StopAndSaveNativeSessionAsync(TimeSpan recordedDuration)
@@ -935,6 +1364,7 @@ namespace LumiaRecPro.Services
                 {
                     ReleaseBackgroundResources();
                     _isStopping = false;
+                    _activeBackend = ActiveSessionBackend.None;
                     _state = RecorderState.Idle;
                     EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
                 }
@@ -953,9 +1383,16 @@ namespace LumiaRecPro.Services
             DiagnosticResult diag = await _telnet.TestAndDiagnoseAsync(cfg.TelnetHost, cfg.TelnetPort, cfg.ScreenCapturePath);
             if (!diag.TelnetConnected || !diag.ScreenCaptureFound)
             {
-                EmitError(!string.IsNullOrEmpty(diag.ErrorMessage)
-                    ? diag.ErrorMessage
-                    : "CMD Injector или ScreenCapture.exe недоступны.");
+                if (!PlatformHelper.IsMobile)
+                {
+                    EmitError("Серийные скриншоты CMD ScreenCapture работают на Windows 10 Mobile (с CMD Injector). На ПК / Xbox / VR используй системный скриншот или кнопку записи MP4.");
+                }
+                else
+                {
+                    EmitError(!string.IsNullOrEmpty(diag.ErrorMessage)
+                        ? diag.ErrorMessage
+                        : "CMD Injector или ScreenCapture.exe недоступны.");
+                }
                 return 0;
             }
 
@@ -1122,6 +1559,7 @@ namespace LumiaRecPro.Services
                 }
                 ReleaseBackgroundResources();
                 _isStopping = false;
+                _activeBackend = ActiveSessionBackend.None;
                 _state = RecorderState.Idle;
                 EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
             }
@@ -1218,6 +1656,7 @@ namespace LumiaRecPro.Services
 
                     _sessionFolder = folder;
                     _isNativeEngineSession = true;
+                    _activeBackend = ActiveSessionBackend.CmdNativeEngine;
                     _isStopping = false;
                     _autoStopTriggered = false;
                     _lastPolledNativeFrames = -1;
@@ -1295,6 +1734,7 @@ namespace LumiaRecPro.Services
                     {
                         _sessionFolder = folder;
                         _isNativeEngineSession = false;
+                        _activeBackend = ActiveSessionBackend.CmdLegacyBatch;
                         _isStopping = false;
                         _autoStopTriggered = false;
                         _countedFrameNames.Clear();
@@ -1336,13 +1776,59 @@ namespace LumiaRecPro.Services
 
         private async void TelemetryTimer_Tick(object sender, object e)
         {
-            if (_state != RecorderState.Recording || _sessionFolder == null)
+            if (_state != RecorderState.Recording)
             {
                 return;
             }
 
             TimeSpan elapsed = DateTime.UtcNow - _recordStartUtc;
             _telemetryTickCount++;
+
+            if (_activeBackend == ActiveSessionBackend.WindowsGraphicsCapture)
+            {
+                await TickWgcTelemetryAsync(elapsed);
+                return;
+            }
+
+            if (_activeBackend == ActiveSessionBackend.MixedRealityCamera)
+            {
+                long mrcBytes = await _mrcService.GetLiveBytesAsync();
+                double mrcMb = mrcBytes / (1024.0 * 1024.0);
+                double approxFps = _activeSettings != null ? _activeSettings.TargetFps : 30.0;
+
+                EmitTelemetry(new CaptureTelemetry
+                {
+                    State = RecorderState.Recording,
+                    Elapsed = elapsed,
+                    FrameCount = (int)Math.Round(elapsed.TotalSeconds * approxFps),
+                    EffectiveFps = approxFps,
+                    BufferMegabytes = mrcMb,
+                    IsAudioRecording = _activeSettings != null && _activeSettings.RecordMicrophone,
+                    IsBackgroundActive = _extSession != null,
+                    ActiveResolutionText = _mrcService.ActiveResolutionText,
+                    EngineTierText = _mrcService.ActiveModeLabel,
+                    StatusMessage = string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Запись {0} ({1})...",
+                        _mrcService.ActiveResolutionText,
+                        _mrcService.ActiveModeLabel)
+                });
+
+                if (_activeSettings != null &&
+                    _activeSettings.MaxDurationSeconds > 0 &&
+                    elapsed.TotalSeconds >= _activeSettings.MaxDurationSeconds &&
+                    !_autoStopTriggered)
+                {
+                    _autoStopTriggered = true;
+                    await StopRecordingAsync();
+                }
+                return;
+            }
+
+            if (_sessionFolder == null)
+            {
+                return;
+            }
 
             if (_isNativeEngineSession)
             {
@@ -1918,11 +2404,65 @@ namespace LumiaRecPro.Services
             }
         }
 
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private async Task TickWgcTelemetryAsync(TimeSpan elapsed)
+        {
+            WindowsGraphicsCaptureService wgc = GetOrCreateWgcService();
+            long bytes = await wgc.GetLiveBytesAsync();
+            if (_state != RecorderState.Recording)
+            {
+                return;
+            }
+
+            double mb = bytes / (1024.0 * 1024.0);
+            int frames = wgc.CapturedFrames;
+            double fps = wgc.CurrentFps;
+            if (fps <= 0.1 && elapsed.TotalSeconds > 0.25 && frames > 0)
+            {
+                fps = frames / elapsed.TotalSeconds;
+            }
+
+            EmitTelemetry(new CaptureTelemetry
+            {
+                State = RecorderState.Recording,
+                Elapsed = elapsed,
+                FrameCount = frames,
+                EffectiveFps = fps,
+                BufferMegabytes = mb,
+                IsAudioRecording = _audioRecorder.IsRecording,
+                IsBackgroundActive = _extSession != null,
+                ActiveResolutionText = wgc.ActiveResolutionText,
+                EngineTierText = "WGC GPU",
+                StatusMessage = string.Format(
+                    CultureInfo.InvariantCulture,
+                    "Запись {0} (WGC GPU) • {1:0.0} FPS",
+                    wgc.ActiveResolutionText,
+                    fps)
+            });
+
+            if (_activeSettings != null &&
+                _activeSettings.MaxDurationSeconds > 0 &&
+                elapsed.TotalSeconds >= _activeSettings.MaxDurationSeconds &&
+                !_autoStopTriggered)
+            {
+                _autoStopTriggered = true;
+                await StopRecordingAsync();
+            }
+        }
+
         private async Task CleanupFailedStartAsync()
         {
             if (_telemetryTimer != null)
             {
                 _telemetryTimer.Stop();
+            }
+            if (_wgcService != null && _wgcService.IsRecording)
+            {
+                try { await _wgcService.StopAsync(); } catch { }
+            }
+            if (_mrcService.IsRecording)
+            {
+                try { await _mrcService.StopAsync(); } catch { }
             }
             if (_sessionFolder != null)
             {
@@ -1940,6 +2480,7 @@ namespace LumiaRecPro.Services
             ReleaseBackgroundResources();
             ToastNotificationHelper.ClearRecordingToast();
             _isNativeEngineSession = false;
+            _activeBackend = ActiveSessionBackend.None;
             _state = RecorderState.Idle;
         }
 

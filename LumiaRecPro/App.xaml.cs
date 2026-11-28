@@ -1,4 +1,5 @@
 using System;
+using System.Runtime.CompilerServices;
 using LumiaRecPro.Models;
 using LumiaRecPro.Services;
 using Windows.ApplicationModel;
@@ -21,9 +22,27 @@ namespace LumiaRecPro
         public App()
         {
             this.InitializeComponent();
+            if (PlatformHelper.IsXbox &&
+                ApiInformation.IsPropertyPresent("Windows.UI.Xaml.Application", "RequiresPointerMode"))
+            {
+                EnableXboxControllerFocusModeNoInline();
+            }
             this.Suspending += OnSuspending;
             this.Resuming += OnResuming;
             this.UnhandledException += OnUnhandledException;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void EnableXboxControllerFocusModeNoInline()
+        {
+            try
+            {
+                this.RequiresPointerMode = ApplicationRequiresPointerMode.WhenRequested;
+            }
+            catch
+            {
+                // Ignore if unavailable on older builds.
+            }
         }
 
         private async void OnResuming(object sender, object e)
@@ -103,7 +122,7 @@ namespace LumiaRecPro
                 rootFrame = new Frame();
                 rootFrame.NavigationFailed += OnNavigationFailed;
                 Window.Current.Content = rootFrame;
-                ConfigureMobileChrome();
+                ConfigureDeviceChrome();
             }
 
             if (!string.IsNullOrEmpty(activationArg))
@@ -158,14 +177,21 @@ namespace LumiaRecPro
             Window.Current.Content = sv;
         }
 
-        private static void ConfigureMobileChrome()
+        private static void ConfigureDeviceChrome()
         {
             try
             {
-                ApplicationView.GetForCurrentView().TitleBar.BackgroundColor = Color.FromArgb(255, 9, 11, 16);
-                ApplicationView.GetForCurrentView().TitleBar.ForegroundColor = Colors.White;
-                ApplicationView.GetForCurrentView().TitleBar.ButtonBackgroundColor = Color.FromArgb(255, 9, 11, 16);
-                ApplicationView.GetForCurrentView().TitleBar.ButtonForegroundColor = Colors.White;
+                var view = ApplicationView.GetForCurrentView();
+                if (PlatformHelper.IsXbox &&
+                    ApiInformation.IsMethodPresent("Windows.UI.ViewManagement.ApplicationView", "SetDesiredBoundsMode"))
+                {
+                    SetXboxBoundsModeNoInline(view);
+                }
+
+                view.TitleBar.BackgroundColor = Color.FromArgb(255, 9, 11, 16);
+                view.TitleBar.ForegroundColor = Colors.White;
+                view.TitleBar.ButtonBackgroundColor = Color.FromArgb(255, 9, 11, 16);
+                view.TitleBar.ButtonForegroundColor = Colors.White;
             }
             catch
             {
@@ -191,6 +217,15 @@ namespace LumiaRecPro
                 }
             }
 #endif
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void SetXboxBoundsModeNoInline(ApplicationView view)
+        {
+            if (view != null)
+            {
+                view.SetDesiredBoundsMode(ApplicationViewBoundsMode.UseCoreWindow);
+            }
         }
 
         private void OnNavigationFailed(object sender, NavigationFailedEventArgs e)

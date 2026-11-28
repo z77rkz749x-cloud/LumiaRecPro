@@ -8,7 +8,7 @@
   <Identity
     Name="LumiaRecPro"
     Publisher="CN=LumiaRecPro"
-    Version="1.0.5.0" />
+    Version="2.0.0.0" />
 
   <mp:PhoneIdentity
     PhoneProductId="f3c9a412-8b75-4d2e-9a61-5c0e8b3d17f4"
@@ -36,7 +36,7 @@
         DisplayName="LumiaRec Pro"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png"
-        Description="Профессиональная запись экрана для Windows 10 Mobile (CMD Injector)"
+        Description="Универсальная запись экрана и видео для Windows 10/11 (ПК, Xbox, HoloLens/VR, Mobile)"
         BackgroundColor="#090B10">
         <uap:DefaultTile
           Wide310x150Logo="Assets\Wide310x150Logo.png"
@@ -65,5 +65,6 @@
     <uap:Capability Name="videosLibrary" />
     <uap:Capability Name="picturesLibrary" />
     <DeviceCapability Name="microphone" />
+    <DeviceCapability Name="webcam" />
   </Capabilities>
 </Package>

@@ -436,8 +436,11 @@
                                     <StackPanel Grid.Column="2">
                                         <TextBlock Text="Движок захвата" FontSize="12" Foreground="{StaticResource TextSecondaryBrush}" Margin="0,0,0,4" />
                                         <ComboBox x:Name="QuickEngineCombo" HorizontalAlignment="Stretch" SelectionChanged="QuickEngineCombo_SelectionChanged">
-                                            <ComboBoxItem Content="GPU H.264 (до 60 FPS)" Tag="0" />
-                                            <ComboBoxItem Content="Legacy (ScreenCap)" Tag="1" />
+                                            <ComboBoxItem Content="Авто (ПК / Xbox / VR / Lumia)" Tag="0" />
+                                            <ComboBoxItem Content="Экран Windows (ПК / VR, 60 FPS)" Tag="1" />
+                                            <ComboBoxItem Content="Mixed Reality / Камера (VR / Xbox)" Tag="2" />
+                                            <ComboBoxItem Content="Lumia GPU H.264 (CMD Injector)" Tag="3" />
+                                            <ComboBoxItem Content="Lumia Legacy (ScreenCapture)" Tag="4" />
                                         </ComboBox>
                                     </StackPanel>
                                 </Grid>
