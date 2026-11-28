@@ -29,7 +29,7 @@ namespace LumiaRecPro
         private RecordingItem _selectedRecording;
         private IRandomAccessStream _previewStream;
         private CancellationTokenSource _trimCts;
-        private bool _isUiSyncing;
+        private bool _isUiSyncing = true;
         private bool _isDiagnosticsRunning;
         private bool _isTrimming;
         private bool _isPulseActive;
@@ -37,57 +37,73 @@ namespace LumiaRecPro
 
         public MainPage()
         {
-            this.InitializeComponent();
-
+            _isUiSyncing = true;
             _settings = RecorderSettings.Load();
-            _session.Initialize(CuePlayerElement, Dispatcher);
-
-            _session.TelemetryUpdated += Session_TelemetryUpdated;
-            _session.RecordingCompleted += Session_RecordingCompleted;
-            _session.ErrorOccurred += Session_ErrorOccurred;
-            AppLogger.LogUpdated += AppLogger_LogUpdated;
-
-            RecordingsListView.ItemsSource = _recordings;
-            LoopbackCommandBox.Text = _session.Telnet.GetLoopbackExemptionCommand();
+            this.InitializeComponent();
 
             try
             {
-                DataTransferManager.GetForCurrentView().DataRequested += MainPage_DataRequested;
-            }
-            catch
-            {
-                // Ignore if DataTransferManager is unavailable in host context.
-            }
+                _session.Initialize(CuePlayerElement, Dispatcher);
 
-            SyncAllControlsFromSettings();
-            RefreshLogView();
+                _session.TelemetryUpdated += Session_TelemetryUpdated;
+                _session.RecordingCompleted += Session_RecordingCompleted;
+                _session.ErrorOccurred += Session_ErrorOccurred;
+                AppLogger.LogUpdated += AppLogger_LogUpdated;
+
+                RecordingsListView.ItemsSource = _recordings;
+                LoopbackCommandBox.Text = _session.Telnet.GetLoopbackExemptionCommand();
+
+                try
+                {
+                    DataTransferManager.GetForCurrentView().DataRequested += MainPage_DataRequested;
+                }
+                catch
+                {
+                    // Ignore if DataTransferManager is unavailable in host context.
+                }
+
+                SyncAllControlsFromSettings();
+                RefreshLogView();
+            }
+            catch (Exception ex)
+            {
+                _isUiSyncing = false;
+                AppLogger.Error("Ошибка инициализации MainPage", ex);
+            }
         }
 
         protected override async void OnNavigatedTo(NavigationEventArgs e)
         {
             base.OnNavigatedTo(e);
 
-            Window.Current.Activated += CurrentWindow_Activated;
+            try
+            {
+                Window.Current.Activated += CurrentWindow_Activated;
 
 #if HAS_WINDOWS_MOBILE
-            if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
-            {
-                Windows.Phone.UI.Input.HardwareButtons.BackPressed += HardwareButtons_BackPressed;
-            }
+                if (ApiInformation.IsTypePresent("Windows.Phone.UI.Input.HardwareButtons"))
+                {
+                    Windows.Phone.UI.Input.HardwareButtons.BackPressed += HardwareButtons_BackPressed;
+                }
 #endif
 
-            await CheckPendingRecoveryAsync();
-            await RefreshLibraryAsync();
-            var unused = RunDiagnosticsAsync(true);
+                await CheckPendingRecoveryAsync();
+                await RefreshLibraryAsync();
+                var unused = RunDiagnosticsAsync(true);
 
-            string arg = !string.IsNullOrEmpty(App.PendingToastArgument)
-                ? App.PendingToastArgument
-                : (e != null ? e.Parameter as string : null);
+                string arg = !string.IsNullOrEmpty(App.PendingToastArgument)
+                    ? App.PendingToastArgument
+                    : (e != null ? e.Parameter as string : null);
 
-            if (!string.IsNullOrEmpty(arg))
+                if (!string.IsNullOrEmpty(arg))
+                {
+                    App.PendingToastArgument = null;
+                    HandleToastAction(arg);
+                }
+            }
+            catch (Exception ex)
             {
-                App.PendingToastArgument = null;
-                HandleToastAction(arg);
+                AppLogger.Error("Ошибка при открытии MainPage", ex);
             }
         }
 
@@ -461,7 +477,7 @@ namespace LumiaRecPro
 
         private void QuickMicToggle_Toggled(object sender, RoutedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null || QuickMicToggle == null || SetMicToggle == null) return;
             _settings.RecordMicrophone = QuickMicToggle.IsOn;
             _isUiSyncing = true;
             SetMicToggle.IsOn = _settings.RecordMicrophone;
@@ -471,14 +487,14 @@ namespace LumiaRecPro
 
         private void QuickToastToggle_Toggled(object sender, RoutedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null || QuickToastToggle == null) return;
             _settings.ShowNotifications = QuickToastToggle.IsOn;
             ApplySettingsAndSave();
         }
 
         private void QuickCountdownCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null || QuickCountdownCombo == null) return;
             int val;
             if (int.TryParse(GetComboTag(QuickCountdownCombo, "3"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
             {
@@ -489,7 +505,7 @@ namespace LumiaRecPro
 
         private void QuickEngineCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null || QuickEngineCombo == null) return;
             int val;
             if (int.TryParse(GetComboTag(QuickEngineCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out val))
             {
@@ -524,34 +540,34 @@ namespace LumiaRecPro
 
         private void SettingsControl_Changed(object sender, SelectionChangedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null) return;
 
             int resVal;
-            if (int.TryParse(GetComboTag(SetResolutionCombo, "2"), NumberStyles.Integer, CultureInfo.InvariantCulture, out resVal))
+            if (SetResolutionCombo != null && int.TryParse(GetComboTag(SetResolutionCombo, "2"), NumberStyles.Integer, CultureInfo.InvariantCulture, out resVal))
             {
                 _settings.Resolution = (ResolutionPreset)resVal;
             }
 
             int timingVal;
-            if (int.TryParse(GetComboTag(SetTimingCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out timingVal))
+            if (SetTimingCombo != null && int.TryParse(GetComboTag(SetTimingCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out timingVal))
             {
                 _settings.TimingMode = (TimingMode)timingVal;
             }
 
             double speedVal;
-            if (double.TryParse(GetComboTag(SetSpeedCombo, "1.0"), NumberStyles.Float, CultureInfo.InvariantCulture, out speedVal))
+            if (SetSpeedCombo != null && double.TryParse(GetComboTag(SetSpeedCombo, "1.0"), NumberStyles.Float, CultureInfo.InvariantCulture, out speedVal))
             {
                 _settings.SpeedMultiplier = speedVal;
             }
 
             int audioVal;
-            if (int.TryParse(GetComboTag(SetAudioQualityCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out audioVal))
+            if (SetAudioQualityCombo != null && int.TryParse(GetComboTag(SetAudioQualityCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out audioVal))
             {
                 _settings.AudioQuality = (AudioQualityPreset)audioVal;
             }
 
             int maxDurVal;
-            if (int.TryParse(GetComboTag(SetMaxDurCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDurVal))
+            if (SetMaxDurCombo != null && int.TryParse(GetComboTag(SetMaxDurCombo, "0"), NumberStyles.Integer, CultureInfo.InvariantCulture, out maxDurVal))
             {
                 _settings.MaxDurationSeconds = maxDurVal;
             }
@@ -561,7 +577,12 @@ namespace LumiaRecPro
 
         private void SettingsSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null ||
+                SetFpsSlider == null || SetBitrateSlider == null || SetVolumeSlider == null || SetFrameDelaySlider == null ||
+                SetFpsValueText == null || SetBitrateValueText == null || SetVolumeValueText == null || SetFrameDelayText == null)
+            {
+                return;
+            }
 
             _settings.TargetFps = (int)Math.Round(SetFpsSlider.Value);
             SetFpsValueText.Text = string.Format(CultureInfo.InvariantCulture, "{0} FPS", _settings.TargetFps);
@@ -580,7 +601,7 @@ namespace LumiaRecPro
 
         private void SettingsToggle_Toggled(object sender, RoutedEventArgs e)
         {
-            if (_isUiSyncing) return;
+            if (_isUiSyncing || _settings == null || SetMicToggle == null || QuickMicToggle == null || SetSoundCuesToggle == null || SetCleanupToggle == null) return;
 
             _settings.RecordMicrophone = SetMicToggle.IsOn;
             _isUiSyncing = true;
@@ -618,6 +639,7 @@ namespace LumiaRecPro
 
         private async void MainPivot_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
+            if (_isUiSyncing || MainPivot == null) return;
             if (MainPivot.SelectedIndex == 1)
             {
                 await RefreshLibraryAsync();
@@ -747,7 +769,7 @@ namespace LumiaRecPro
 
         private void TrimSlider_ValueChanged(object sender, RangeBaseValueChangedEventArgs e)
         {
-            if (_isUiSyncing)
+            if (_isUiSyncing || TrimStartSlider == null || TrimEndSlider == null || TrimStartLabel == null || TrimEndLabel == null)
             {
                 return;
             }

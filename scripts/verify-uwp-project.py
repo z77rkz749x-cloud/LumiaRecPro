@@ -289,6 +289,10 @@ def check_xaml_files():
 
             for el in root.iter():
                 tag = strip_ns(el.tag)
+                if tag == "Border":
+                    for child in list(el):
+                        if "VisualStateGroups" in strip_ns(child.tag):
+                            err(f"VisualStateManager.VisualStateGroups must be inside a Panel (like Grid), not directly inside <Border>, in {rel(full)}")
                 if tag in ("Grid", "StackPanel", "RelativePanel"):
                     for attr in ("Padding", "BorderBrush", "BorderThickness", "CornerRadius", "Spacing", "BackgroundSizing"):
                         if attr in el.attrib:

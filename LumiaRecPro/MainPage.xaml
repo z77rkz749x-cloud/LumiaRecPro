@@ -7,12 +7,12 @@
     <Page.Resources>
         <Storyboard x:Name="RecordingPulseStoryboard" RepeatBehavior="Forever">
             <DoubleAnimation
-                Storyboard.TargetName="PulseRingScale"
-                Storyboard.TargetProperty="ScaleX"
+                Storyboard.TargetName="PulseRingEllipse"
+                Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleX)"
                 From="0.96" To="1.18" Duration="0:0:1.1" />
             <DoubleAnimation
-                Storyboard.TargetName="PulseRingScale"
-                Storyboard.TargetProperty="ScaleY"
+                Storyboard.TargetName="PulseRingEllipse"
+                Storyboard.TargetProperty="(UIElement.RenderTransform).(ScaleTransform.ScaleY)"
                 From="0.96" To="1.18" Duration="0:0:1.1" />
             <DoubleAnimation
                 Storyboard.TargetName="PulseRingEllipse"
@@ -111,12 +111,14 @@
                Grid.Row="2"
                SelectionChanged="MainPivot_SelectionChanged"
                Foreground="{StaticResource TextPrimaryBrush}">
+            <Pivot.HeaderTemplate>
+                <DataTemplate>
+                    <TextBlock FontSize="18" FontWeight="SemiBold" Text="{Binding}" />
+                </DataTemplate>
+            </Pivot.HeaderTemplate>
 
             <!-- TAB 1: RECORDER -->
-            <PivotItem>
-                <PivotItem.Header>
-                    <TextBlock Text="Запись" FontSize="16" FontWeight="SemiBold" />
-                </PivotItem.Header>
+            <PivotItem Header="Запись">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12,8,12,20">
 
@@ -404,10 +406,7 @@
             </PivotItem>
 
             <!-- TAB 2: GALLERY & TRIMMER -->
-            <PivotItem>
-                <PivotItem.Header>
-                    <TextBlock Text="Галерея" FontSize="16" FontWeight="SemiBold" />
-                </PivotItem.Header>
+            <PivotItem Header="Галерея">
                 <Grid Margin="12,8,12,12">
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto" />
@@ -494,10 +493,7 @@
             </PivotItem>
 
             <!-- TAB 3: SETTINGS -->
-            <PivotItem>
-                <PivotItem.Header>
-                    <TextBlock Text="Настройки" FontSize="16" FontWeight="SemiBold" />
-                </PivotItem.Header>
+            <PivotItem Header="Настройки">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12,8,12,20">
 
@@ -643,10 +639,7 @@
             </PivotItem>
 
             <!-- TAB 4: CMD / DIAGNOSTICS -->
-            <PivotItem>
-                <PivotItem.Header>
-                    <TextBlock Text="CMD" FontSize="16" FontWeight="SemiBold" />
-                </PivotItem.Header>
+            <PivotItem Header="CMD">
                 <ScrollViewer VerticalScrollBarVisibility="Auto">
                     <StackPanel Margin="12,8,12,20">
 

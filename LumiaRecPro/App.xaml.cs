@@ -4,10 +4,12 @@ using LumiaRecPro.Services;
 using Windows.ApplicationModel;
 using Windows.ApplicationModel.Activation;
 using Windows.Foundation.Metadata;
+using Windows.Storage;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
+using Windows.UI.Xaml.Media;
 using Windows.UI.Xaml.Navigation;
 
 namespace LumiaRecPro
@@ -20,11 +22,42 @@ namespace LumiaRecPro
         {
             this.InitializeComponent();
             this.Suspending += OnSuspending;
+            this.UnhandledException += OnUnhandledException;
+        }
+
+        private void OnUnhandledException(object sender, Windows.UI.Xaml.UnhandledExceptionEventArgs e)
+        {
+            try
+            {
+                e.Handled = true;
+                string detail = e.Exception != null ? e.Exception.ToString() : (e.Message ?? "Unknown exception");
+                AppLogger.Error("UnhandledException: " + detail);
+                SaveCrashLogAsync(detail);
+            }
+            catch
+            {
+                // Ignore secondary exception inside unhandled exception handler.
+            }
+        }
+
+        private static async void SaveCrashLogAsync(string text)
+        {
+            try
+            {
+                StorageFile file = await ApplicationData.Current.LocalFolder.CreateFileAsync(
+                    "last_crash.txt",
+                    CreationCollisionOption.ReplaceExisting);
+                await FileIO.WriteTextAsync(file, DateTime.Now.ToString("O") + "\r\n" + (text ?? string.Empty));
+            }
+            catch
+            {
+                // Ignore storage write errors on crash.
+            }
         }
 
         protected override void OnLaunched(LaunchActivatedEventArgs e)
         {
-            EnsureRootFrameAndShow(e.Arguments);
+            EnsureRootFrameAndShow(e != null ? e.Arguments : string.Empty);
         }
 
         protected override void OnActivated(IActivatedEventArgs args)
@@ -60,7 +93,17 @@ namespace LumiaRecPro
 
             if (rootFrame.Content == null)
             {
-                rootFrame.Navigate(typeof(MainPage), activationArg);
+                try
+                {
+                    rootFrame.Navigate(typeof(MainPage), activationArg);
+                }
+                catch (Exception ex)
+                {
+                    string detail = ex.ToString();
+                    AppLogger.Error("Startup Navigate failed: " + detail);
+                    SaveCrashLogAsync(detail);
+                    ShowStartupDiagnosticScreen(detail);
+                }
             }
             else if (!string.IsNullOrEmpty(activationArg))
             {
@@ -73,6 +116,26 @@ namespace LumiaRecPro
             }
 
             Window.Current.Activate();
+        }
+
+        private static void ShowStartupDiagnosticScreen(string errorDetail)
+        {
+            var tb = new TextBlock
+            {
+                Text = "Ошибка запуска LumiaRec Pro:\n\n" + (errorDetail ?? "Неизвестная ошибка"),
+                Foreground = new SolidColorBrush(Colors.White),
+                TextWrapping = TextWrapping.Wrap,
+                FontSize = 13,
+                Margin = new Thickness(16)
+            };
+
+            var sv = new ScrollViewer
+            {
+                Background = new SolidColorBrush(Color.FromArgb(255, 9, 11, 16)),
+                Content = tb
+            };
+
+            Window.Current.Content = sv;
         }
 
         private static void ConfigureMobileChrome()
@@ -95,9 +158,12 @@ namespace LumiaRecPro
                 try
                 {
                     var statusBar = StatusBar.GetForCurrentView();
-                    statusBar.BackgroundColor = Color.FromArgb(255, 9, 11, 16);
-                    statusBar.BackgroundOpacity = 1.0;
-                    statusBar.ForegroundColor = Color.FromArgb(255, 220, 230, 245);
+                    if (statusBar != null)
+                    {
+                        statusBar.BackgroundColor = Color.FromArgb(255, 9, 11, 16);
+                        statusBar.BackgroundOpacity = 1.0;
+                        statusBar.ForegroundColor = Color.FromArgb(255, 220, 230, 245);
+                    }
                 }
                 catch
                 {
@@ -109,7 +175,16 @@ namespace LumiaRecPro
 
         private void OnNavigationFailed(object sender, NavigationFailedEventArgs e)
         {
-            throw new Exception("Failed to load Page " + e.SourcePageType.FullName);
+            string msg = e != null && e.Exception != null
+                ? e.Exception.ToString()
+                : ("Failed to load Page " + (e != null && e.SourcePageType != null ? e.SourcePageType.FullName : "unknown"));
+            if (e != null)
+            {
+                e.Handled = true;
+            }
+            AppLogger.Error("OnNavigationFailed: " + msg);
+            SaveCrashLogAsync(msg);
+            ShowStartupDiagnosticScreen(msg);
         }
 
         private void OnSuspending(object sender, SuspendingEventArgs e)

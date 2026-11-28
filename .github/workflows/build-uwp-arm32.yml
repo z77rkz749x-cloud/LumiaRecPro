@@ -104,7 +104,7 @@ jobs:
           $depsOut = Join-Path $artDir "Dependencies\ARM"
           New-Item -ItemType Directory -Force -Path $artDir, $depsOut | Out-Null
 
-          $dest = Join-Path $artDir "LumiaRecPro_1.0.0.0_ARM32_signed.appx"
+          $dest = Join-Path $artDir "LumiaRecPro_1.0.1.0_ARM32_signed.appx"
           Copy-Item $pkg.FullName $dest -Force
 
           $depFiles = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
@@ -167,7 +167,7 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.0.0_ARM32_Full.zip"
+          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.1.0_ARM32_Full.zip"
           $bundleStage = Join-Path $env:RUNNER_TEMP "LumiaRecPro_Full"
           New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
           Copy-Item $dest, $cerPath $bundleStage -Force
@@ -180,7 +180,7 @@ jobs:
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $dest = Join-Path "artifact" "LumiaRecPro_1.0.0.0_ARM32_signed.appx"
+          $dest = Join-Path "artifact" "LumiaRecPro_1.0.1.0_ARM32_signed.appx"
           if (-not (Test-Path $dest)) {
             Write-Error "Signed package missing: $dest"
             exit 1
