@@ -132,20 +132,40 @@
                                 Padding="12"
                                 Margin="0,0,0,12">
                             <StackPanel>
-                                <TextBlock Text="ТРЕБУЕТСЯ РАЗРЕШЕНИЕ CMD INJECTOR"
+                                <TextBlock x:Name="CmdBannerTitleText"
+                                           Text="ТРЕБУЕТСЯ РАЗРЕШЕНИЕ CMD INJECTOR"
                                            FontSize="10"
                                            FontWeight="Bold"
                                            Foreground="{StaticResource AccentAmberBrush}"
                                            Margin="0,0,0,4" />
-                                <TextBlock Text="Для записи экрана нажми кнопку ниже — команда Loopback скопируется сама и откроется CMD Injector (вставь её во вкладке Terminal один раз)."
+                                <TextBlock x:Name="CmdBannerBodyText"
+                                           Text="Нажми кнопку ниже — команда Loopback скопируется сама и откроется CMD Injector (выполни её в Terminal один раз). Если уже выдало «OK.», полностью закрой и снова открой LumiaRec Pro."
                                            FontSize="12"
                                            Foreground="#FFE3A8"
                                            TextWrapping="Wrap"
+                                           Margin="0,0,0,6" />
+                                <TextBlock x:Name="CmdBannerReasonText"
+                                           Text=""
+                                           FontSize="11"
+                                           Foreground="#FFD08A"
+                                           TextWrapping="Wrap"
                                            Margin="0,0,0,8" />
-                                <Button Content="Скопировать команду и открыть CMD Injector"
-                                        Click="OneTapSetupButton_Click"
-                                        Style="{StaticResource StudioPrimaryButtonStyle}"
-                                        HorizontalAlignment="Stretch" />
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="8" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0"
+                                            Content="Копировать и открыть CMD"
+                                            Click="OneTapSetupButton_Click"
+                                            Style="{StaticResource StudioPrimaryButtonStyle}"
+                                            HorizontalAlignment="Stretch" />
+                                    <Button Grid.Column="2"
+                                            Content="Проверить"
+                                            Click="RunDiagnosticsButton_Click"
+                                            Style="{StaticResource StudioSecondaryButtonStyle}" />
+                                </Grid>
                             </StackPanel>
                         </Border>
 
@@ -653,7 +673,7 @@
                                         <ColumnDefinition Width="*" />
                                         <ColumnDefinition Width="Auto" />
                                     </Grid.ColumnDefinitions>
-                                    <TextBlock Grid.Column="0" Text="Telnet-мост (127.0.0.1:9999)" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                    <TextBlock x:Name="DiagTelnetHostText" Grid.Column="0" Text="Telnet-мост (127.0.0.1:9999)" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
                                     <TextBlock x:Name="DiagTelnetText" Grid.Column="1" Text="Не проверено" FontSize="13" FontWeight="Bold" Foreground="{StaticResource AccentAmberBrush}" />
                                 </Grid>
 

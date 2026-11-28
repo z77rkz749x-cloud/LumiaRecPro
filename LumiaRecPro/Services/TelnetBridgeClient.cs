@@ -1,66 +1,83 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
+using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using LumiaRecPro.Models;
 using Windows.ApplicationModel;
 using Windows.Networking;
-using Windows.Networking.Sockets;
-using Windows.Storage.Streams;
+using Windows.Networking.Connectivity;
+using Windows.Storage;
 
 namespace LumiaRecPro.Services
 {
     public sealed class PersistentTelnetSession : IDisposable
     {
-        private StreamSocket _socket;
-        private DataWriter _writer;
-        private DataReader _reader;
+        private const int MaxCapturedBytes = 8192;
+        private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
+
+        private TcpClient _tcp;
+        private NetworkStream _stream;
         private CancellationTokenSource _drainCts;
         private readonly SemaphoreSlim _sendLock = new SemaphoreSlim(1, 1);
+        private readonly object _outputLock = new object();
+        private readonly List<byte> _outputBytes = new List<byte>(1024);
         private bool _disposed;
 
         public bool IsConnected
         {
-            get { return !_disposed && _socket != null && _writer != null; }
+            get { return !_disposed && _tcp != null && _tcp.Connected && _stream != null; }
         }
 
-        public async Task ConnectAsync(string host, int port)
+        public async Task ConnectAsync(string host, int port, int connectTimeoutMs = 3500)
         {
             string safeHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
             int safePort = port > 0 && port <= 65535 ? port : 9999;
 
-            var socket = new StreamSocket();
-            var connectCts = new CancellationTokenSource(4000);
+            var tcp = new TcpClient(AddressFamily.InterNetwork);
+            tcp.NoDelay = true;
+
             try
             {
-                await socket.ConnectAsync(new HostName(safeHost), safePort.ToString(CultureInfo.InvariantCulture)).AsTask(connectCts.Token);
+                Task connectTask = tcp.ConnectAsync(safeHost, safePort);
+                Task winner = await Task.WhenAny(connectTask, Task.Delay(connectTimeoutMs));
+                if (winner != connectTask)
+                {
+                    var ignoredFault = connectTask.ContinueWith(
+                        t => { Exception ex = t.Exception; },
+                        TaskContinuationOptions.OnlyOnFaulted);
+                    throw new TimeoutException(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Таймаут TCP-подключения к {0}:{1} ({2} мс)",
+                        safeHost,
+                        safePort,
+                        connectTimeoutMs));
+                }
+
+                await connectTask;
             }
             catch
             {
-                socket.Dispose();
+                try { tcp.Dispose(); } catch { }
                 throw;
             }
-            finally
-            {
-                connectCts.Dispose();
-            }
 
-            _socket = socket;
-            _writer = new DataWriter(_socket.OutputStream);
-            _reader = new DataReader(_socket.InputStream);
-            _reader.InputStreamOptions = InputStreamOptions.Partial;
+            _tcp = tcp;
+            _stream = tcp.GetStream();
             _drainCts = new CancellationTokenSource();
 
-            // Drain incoming banner/echo continuously so the TCP receive buffer never blocks cmd.exe.
-            var ignored = DrainLoopAsync();
-            await Task.Delay(150);
+            var ignoredDrain = DrainLoopAsync();
+            // Give CMD Injector's telnetd.exe + spawned cmd.exe 200ms to finish prompt setup (matches CMD.Injector Terminal.xaml.cs).
+            await Task.Delay(200);
         }
 
         public async Task SendLineAsync(string command)
         {
-            if (_disposed || _writer == null)
+            if (_disposed || _stream == null)
             {
                 throw new ObjectDisposedException("PersistentTelnetSession");
             }
@@ -68,20 +85,29 @@ namespace LumiaRecPro.Services
             await _sendLock.WaitAsync();
             try
             {
-                if (_disposed || _writer == null)
+                if (_disposed || _stream == null)
                 {
                     return;
                 }
 
-                byte[] payload = Encoding.UTF8.GetBytes((command ?? string.Empty) + "\r\n");
-                _writer.WriteBytes(payload);
-                await _writer.StoreAsync();
-                await _writer.FlushAsync();
+                byte[] payload = Utf8NoBom.GetBytes((command ?? string.Empty) + "\r\n");
+                await _stream.WriteAsync(payload, 0, payload.Length);
+                await _stream.FlushAsync();
             }
             finally
             {
                 _sendLock.Release();
             }
+        }
+
+        public string GetCapturedOutput()
+        {
+            byte[] snapshot;
+            lock (_outputLock)
+            {
+                snapshot = _outputBytes.ToArray();
+            }
+            return TelnetBridgeClient.StripTelnetIac(snapshot);
         }
 
         public async Task CloseGracefullyAsync()
@@ -93,15 +119,15 @@ namespace LumiaRecPro.Services
 
             try
             {
-                if (_writer != null)
+                if (_stream != null && _tcp != null && _tcp.Connected)
                 {
                     await SendLineAsync("exit");
-                    await Task.Delay(200);
+                    await Task.Delay(150);
                 }
             }
             catch
             {
-                // Ignore graceful exit send errors.
+                // Ignore graceful exit errors.
             }
 
             Dispose();
@@ -109,16 +135,28 @@ namespace LumiaRecPro.Services
 
         private async Task DrainLoopAsync()
         {
+            byte[] buffer = new byte[2048];
             try
             {
-                while (!_disposed && _reader != null && _drainCts != null && !_drainCts.IsCancellationRequested)
+                while (!_disposed && _stream != null && _drainCts != null && !_drainCts.IsCancellationRequested)
                 {
-                    uint loaded = await _reader.LoadAsync(4096).AsTask(_drainCts.Token);
-                    if (loaded == 0)
+                    int read = await _stream.ReadAsync(buffer, 0, buffer.Length, _drainCts.Token);
+                    if (read <= 0)
                     {
                         break;
                     }
-                    _reader.ReadBuffer(loaded);
+
+                    lock (_outputLock)
+                    {
+                        if (_outputBytes.Count < MaxCapturedBytes)
+                        {
+                            int toCopy = Math.Min(read, MaxCapturedBytes - _outputBytes.Count);
+                            for (int i = 0; i < toCopy; i++)
+                            {
+                                _outputBytes.Add(buffer[i]);
+                            }
+                        }
+                    }
                 }
             }
             catch
@@ -138,36 +176,38 @@ namespace LumiaRecPro.Services
             if (_drainCts != null)
             {
                 try { _drainCts.Cancel(); } catch { }
-                _drainCts.Dispose();
+                try { _drainCts.Dispose(); } catch { }
                 _drainCts = null;
             }
 
-            if (_writer != null)
+            if (_stream != null)
             {
-                try { _writer.DetachStream(); } catch { }
-                _writer.Dispose();
-                _writer = null;
+                try { _stream.Dispose(); } catch { }
+                _stream = null;
             }
 
-            if (_reader != null)
+            if (_tcp != null)
             {
-                try { _reader.DetachStream(); } catch { }
-                _reader.Dispose();
-                _reader = null;
+                try { _tcp.Dispose(); } catch { }
+                _tcp = null;
             }
 
-            if (_socket != null)
-            {
-                _socket.Dispose();
-                _socket = null;
-            }
-
-            _sendLock.Dispose();
+            try { _sendLock.Dispose(); } catch { }
         }
     }
 
     public sealed class TelnetBridgeClient
     {
+        private const string DiagProbeFileName = "lr_diag_probe.txt";
+        private const string DiagDoneFileName = "lr_diag_done.flag";
+        private const string DiagWhereFileName = "lr_diag_where.txt";
+
+        private struct EndpointCandidate
+        {
+            public string Host;
+            public int Port;
+        }
+
         public string GetPackageFamilyName()
         {
             try
@@ -176,7 +216,7 @@ namespace LumiaRecPro.Services
             }
             catch
             {
-                return "LumiaRecPro_<PublisherId>";
+                return "LumiaRecPro_PublisherId";
             }
         }
 
@@ -200,6 +240,7 @@ namespace LumiaRecPro.Services
                 LoopbackCommand = GetLoopbackExemptionCommand(),
                 TelnetConnected = false,
                 ScreenCaptureFound = false,
+                ResolvedHost = string.Empty,
                 ResolvedPort = 0,
                 ResolvedScreenCapturePath = string.Empty,
                 Details = string.Empty,
@@ -212,225 +253,181 @@ namespace LumiaRecPro.Services
                 ? @"C:\Windows\System32\ScreenCapture.exe"
                 : screenCapturePath.Trim();
 
-            var portsToTry = new List<int>();
-            portsToTry.Add(safePort);
-            int fallbackPort = safePort == 23 ? 9999 : 23;
-            portsToTry.Add(fallbackPort);
+            List<EndpointCandidate> candidates = BuildCandidateEndpoints(safeHost, safePort);
+            StorageFolder localFolder = ApplicationData.Current.LocalFolder;
+            string probePath = Path.Combine(localFolder.Path, DiagProbeFileName);
+            string donePath = Path.Combine(localFolder.Path, DiagDoneFileName);
+            string wherePath = Path.Combine(localFolder.Path, DiagWhereFileName);
 
-            Exception lastConnEx = null;
-            int activePort = safePort;
+            var endpointErrors = new List<string>();
+            bool sawAccessDenied = false;
+            bool sawCmdNoFile = false;
 
-            for (int p = 0; p < portsToTry.Count; p++)
+            for (int i = 0; i < candidates.Count; i++)
             {
-                int candidatePort = portsToTry[p];
+                EndpointCandidate ep = candidates[i];
+                await CleanupDiagFilesAsync(localFolder);
+
+                var session = new PersistentTelnetSession();
+                bool connectedTcp = false;
                 try
                 {
-                    AppLogger.Info(string.Format(CultureInfo.InvariantCulture, "Проверка Telnet {0}:{1}...", safeHost, candidatePort));
-                    string pingOutput = await ExecuteCommandAsync(safeHost, candidatePort, "echo __LR^_PONG__", 2200);
-                    if (pingOutput != null &&
-                        (pingOutput.IndexOf("__LR_PONG__", StringComparison.OrdinalIgnoreCase) >= 0 || pingOutput.Length > 0))
+                    AppLogger.Info(string.Format(CultureInfo.InvariantCulture, "Проверка Telnet (TcpClient) {0}:{1}...", ep.Host, ep.Port));
+                    await session.ConnectAsync(ep.Host, ep.Port, 3500);
+                    connectedTcp = true;
+                }
+                catch (Exception ex)
+                {
+                    if (IsAccessDeniedError(ex))
+                    {
+                        sawAccessDenied = true;
+                    }
+                    string errLine = FormatEndpointError(ep.Host, ep.Port, ex);
+                    endpointErrors.Add(errLine);
+                    AppLogger.Warn(errLine);
+                    session.Dispose();
+                    continue;
+                }
+
+                if (!connectedTcp)
+                {
+                    session.Dispose();
+                    continue;
+                }
+
+                try
+                {
+                    // File-based handshake (proven by CMD.Injector Terminal): immune to telnetd.exe echo/IAC quirks.
+                    await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, ">\"{0}\" echo PING_OK", probePath));
+                    await Task.Delay(50);
+                    await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, "if exist \"{0}\" >>\"{1}\" echo SC={0}", safePath, probePath));
+                    await Task.Delay(50);
+                    await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, "if exist \"C:\\Windows\\System32\\ScreenCapture.exe\" >>\"{0}\" echo SC=C:\\Windows\\System32\\ScreenCapture.exe", probePath));
+                    await Task.Delay(50);
+                    await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, "if exist \"C:\\Windows\\System32\\msnap.exe\" >>\"{0}\" echo SC=C:\\Windows\\System32\\msnap.exe", probePath));
+                    await Task.Delay(50);
+                    await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, ">\"{0}\" echo DONE", donePath));
+
+                    await WaitForFileAsync(localFolder, DiagDoneFileName, 4000);
+                    string probeText = await ReadTextFileSafeAsync(localFolder, DiagProbeFileName);
+                    string telnetStdout = session.GetCapturedOutput();
+
+                    if (!string.IsNullOrEmpty(probeText) &&
+                        probeText.IndexOf("PING_OK", StringComparison.OrdinalIgnoreCase) >= 0)
                     {
                         result.TelnetConnected = true;
-                        result.ResolvedPort = candidatePort;
-                        activePort = candidatePort;
-                        break;
+                        result.ResolvedHost = ep.Host;
+                        result.ResolvedPort = ep.Port;
+
+                        string foundSc = ExtractScreenCaptureFromProbe(probeText);
+                        if (!string.IsNullOrEmpty(foundSc))
+                        {
+                            result.ScreenCaptureFound = true;
+                            result.ResolvedScreenCapturePath = foundSc;
+                        }
+                        else
+                        {
+                            await DeleteFileIfExistsAsync(localFolder, DiagDoneFileName);
+                            await DeleteFileIfExistsAsync(localFolder, DiagWhereFileName);
+
+                            await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, "where ScreenCapture.exe >\"{0}\" 2>nul", wherePath));
+                            await Task.Delay(50);
+                            await session.SendLineAsync(string.Format(CultureInfo.InvariantCulture, ">\"{0}\" echo DONE", donePath));
+
+                            await WaitForFileAsync(localFolder, DiagDoneFileName, 2500);
+                            string whereText = await ReadTextFileSafeAsync(localFolder, DiagWhereFileName);
+                            string fromWhere = ExtractFirstExeLine(whereText);
+                            if (!string.IsNullOrEmpty(fromWhere))
+                            {
+                                result.ScreenCaptureFound = true;
+                                result.ResolvedScreenCapturePath = fromWhere;
+                            }
+                        }
+
+                        await session.CloseGracefullyAsync();
+                        await CleanupDiagFilesAsync(localFolder);
+
+                        result.Details = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Telnet {0}:{1} = ОК; Захватчик = {2}",
+                            result.ResolvedHost,
+                            result.ResolvedPort,
+                            result.ScreenCaptureFound ? result.ResolvedScreenCapturePath : "Не найден");
+
+                        AppLogger.Info(result.Details);
+                        return result;
+                    }
+                    else
+                    {
+                        sawCmdNoFile = true;
+                        string snippet = BuildCompactSnippet(telnetStdout);
+                        string msg = string.IsNullOrEmpty(snippet)
+                            ? string.Format(CultureInfo.InvariantCulture, "{0}:{1}: TCP открылся, но cmd.exe не создал файл проверки в LocalState", ep.Host, ep.Port)
+                            : string.Format(CultureInfo.InvariantCulture, "{0}:{1}: TCP открылся, cmd.exe не создал файл (вывод: {2})", ep.Host, ep.Port, snippet);
+                        endpointErrors.Add(msg);
+                        AppLogger.Warn(msg);
+                        await session.CloseGracefullyAsync();
                     }
                 }
                 catch (Exception ex)
                 {
-                    lastConnEx = ex;
-                }
-            }
-
-            if (!result.TelnetConnected)
-            {
-                if (lastConnEx != null)
-                {
-                    result.ErrorMessage = DescribeConnectionError(lastConnEx, safePort);
-                    result.Details = result.ErrorMessage;
-                    AppLogger.Error("Ошибка диагностики CMD Injector", lastConnEx);
-                }
-                else
-                {
-                    result.ErrorMessage = "Нет ответа от CMD Injector (порты 9999 / 23).";
-                    result.Details = result.ErrorMessage;
-                }
-                return result;
-            }
-
-            try
-            {
-                string resolvedExe = await ProbeScreenCaptureAsync(safeHost, activePort, safePath);
-                if (!string.IsNullOrEmpty(resolvedExe))
-                {
-                    result.ScreenCaptureFound = true;
-                    result.ResolvedScreenCapturePath = resolvedExe;
-                }
-
-                result.Details = string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Telnet {0}:{1} = ОК; Захватчик = {2}",
-                    safeHost,
-                    activePort,
-                    result.ScreenCaptureFound ? result.ResolvedScreenCapturePath : "Не найден");
-
-                AppLogger.Info(result.Details);
-            }
-            catch (Exception ex)
-            {
-                result.ErrorMessage = DescribeConnectionError(ex, activePort);
-                result.Details = result.ErrorMessage;
-                AppLogger.Error("Ошибка проверки ScreenCapture.exe", ex);
-            }
-
-            return result;
-        }
-
-        private async Task<string> ProbeScreenCaptureAsync(string host, int port, string preferredPath)
-        {
-            string probeCmd = string.Format(
-                CultureInfo.InvariantCulture,
-                "if exist \"{0}\" (echo __SC^_FOUND__=\"{0}\") else (if exist \"C:\\Windows\\System32\\ScreenCapture.exe\" (echo __SC^_FOUND__=\"C:\\Windows\\System32\\ScreenCapture.exe\") else (if exist \"C:\\Windows\\System32\\msnap.exe\" (echo __SC^_FOUND__=\"C:\\Windows\\System32\\msnap.exe\") else (echo __SC^_MISS__)))",
-                preferredPath);
-
-            string output = await ExecuteCommandAsync(host, port, probeCmd, 2500);
-            string found = ExtractMarkerPath(output, "__SC_FOUND__=");
-            if (!string.IsNullOrEmpty(found))
-            {
-                return found;
-            }
-
-            // Fallback: check PATH via where ScreenCapture.exe
-            string whereOutput = await ExecuteCommandAsync(
-                host,
-                port,
-                "for /f \"delims=\" %i in ('where ScreenCapture.exe 2^>nul') do @echo __SC^_FOUND__=\"%i\"",
-                2500);
-            return ExtractMarkerPath(whereOutput, "__SC_FOUND__=");
-        }
-
-        private static string ExtractMarkerPath(string output, string marker)
-        {
-            if (string.IsNullOrEmpty(output))
-            {
-                return string.Empty;
-            }
-
-            int idx = output.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
-            if (idx < 0)
-            {
-                return string.Empty;
-            }
-
-            int start = idx + marker.Length;
-            int end = output.IndexOfAny(new[] { '\r', '\n' }, start);
-            string raw = end >= 0 ? output.Substring(start, end - start) : output.Substring(start);
-            return raw.Trim().Trim('"');
-        }
-
-        public async Task<string> ExecuteCommandAsync(string host, int port, string command, int readTimeoutMs = 1500)
-        {
-            string safeHost = string.IsNullOrWhiteSpace(host) ? "127.0.0.1" : host.Trim();
-            int safePort = port > 0 && port <= 65535 ? port : 9999;
-
-            var socket = new StreamSocket();
-            DataWriter writer = null;
-            DataReader reader = null;
-            var cts = new CancellationTokenSource(4000);
-
-            try
-            {
-                await socket.ConnectAsync(new HostName(safeHost), safePort.ToString(CultureInfo.InvariantCulture)).AsTask(cts.Token);
-
-                writer = new DataWriter(socket.OutputStream);
-                reader = new DataReader(socket.InputStream);
-                reader.InputStreamOptions = InputStreamOptions.Partial;
-
-                // Drain initial telnet banner briefly if available.
-                await ReadAvailableTextAsync(reader, 220);
-
-                byte[] payload = Encoding.UTF8.GetBytes((command ?? string.Empty) + "\r\n");
-                writer.WriteBytes(payload);
-                await writer.StoreAsync().AsTask(cts.Token);
-                await writer.FlushAsync().AsTask(cts.Token);
-
-                string response = await ReadAvailableTextAsync(reader, readTimeoutMs);
-                return response;
-            }
-            finally
-            {
-                cts.Dispose();
-                if (writer != null)
-                {
-                    try { writer.DetachStream(); } catch { }
-                    writer.Dispose();
-                }
-                if (reader != null)
-                {
-                    try { reader.DetachStream(); } catch { }
-                    reader.Dispose();
-                }
-                socket.Dispose();
-            }
-        }
-
-        private static async Task<string> ReadAvailableTextAsync(DataReader reader, int totalWindowMs)
-        {
-            var collected = new List<byte>();
-            DateTime deadline = DateTime.UtcNow.AddMilliseconds(totalWindowMs);
-
-            while (DateTime.UtcNow < deadline)
-            {
-                int remaining = (int)(deadline - DateTime.UtcNow).TotalMilliseconds;
-                if (remaining <= 20)
-                {
-                    break;
-                }
-
-                int chunkWait = Math.Min(remaining, 300);
-                var readCts = new CancellationTokenSource(chunkWait);
-                try
-                {
-                    uint loaded = await reader.LoadAsync(4096).AsTask(readCts.Token);
-                    if (loaded == 0)
-                    {
-                        break;
-                    }
-
-                    byte[] chunk = new byte[loaded];
-                    reader.ReadBytes(chunk);
-                    collected.AddRange(chunk);
-
-                    string partial = StripTelnetIac(collected.ToArray());
-                    if (partial.IndexOf("__SC_FOUND__=", StringComparison.Ordinal) >= 0 ||
-                        partial.IndexOf("__SC_MISS__", StringComparison.Ordinal) >= 0 ||
-                        partial.IndexOf("__LR_PONG__", StringComparison.Ordinal) >= 0 ||
-                        partial.IndexOf("__SHOT_DONE__", StringComparison.Ordinal) >= 0)
-                    {
-                        return partial;
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    if (collected.Count > 0)
-                    {
-                        break;
-                    }
-                }
-                catch
-                {
-                    break;
+                    string errLine = FormatEndpointError(ep.Host, ep.Port, ex);
+                    endpointErrors.Add(errLine);
+                    AppLogger.Error("Ошибка обмена с CMD Injector", ex);
+                    session.Dispose();
                 }
                 finally
                 {
-                    readCts.Dispose();
+                    await CleanupDiagFilesAsync(localFolder);
                 }
             }
 
-            return StripTelnetIac(collected.ToArray());
+            result.ErrorMessage = BuildDiagnosticFailureMessage(endpointErrors, sawAccessDenied, sawCmdNoFile);
+            result.Details = result.ErrorMessage;
+            AppLogger.Error("Диагностика CMD Injector не пройдена:\n" + result.ErrorMessage);
+            return result;
         }
 
-        private static string StripTelnetIac(byte[] raw)
+        public async Task<bool> ExecuteWithFlagAsync(PersistentTelnetSession session, string command, string flagFileName, int timeoutMs = 3500)
+        {
+            if (session == null || !session.IsConnected)
+            {
+                throw new InvalidOperationException("Сессия Telnet не подключена.");
+            }
+
+            StorageFolder localFolder = ApplicationData.Current.LocalFolder;
+            string flagPath = Path.Combine(localFolder.Path, flagFileName);
+            await DeleteFileIfExistsAsync(localFolder, flagFileName);
+
+            string wrapped = string.Format(CultureInfo.InvariantCulture, "{0} & >\"{1}\" echo DONE", command ?? string.Empty, flagPath);
+            await session.SendLineAsync(wrapped);
+            bool completed = await WaitForFileAsync(localFolder, flagFileName, timeoutMs);
+            await DeleteFileIfExistsAsync(localFolder, flagFileName);
+            return completed;
+        }
+
+        public async Task<string> ExecuteCommandAsync(string host, int port, string command, int waitMs = 1500)
+        {
+            var session = new PersistentTelnetSession();
+            try
+            {
+                await session.ConnectAsync(host, port, 3500);
+                await session.SendLineAsync(command);
+                if (waitMs > 0)
+                {
+                    await Task.Delay(waitMs);
+                }
+                string captured = session.GetCapturedOutput();
+                await session.CloseGracefullyAsync();
+                return captured;
+            }
+            finally
+            {
+                session.Dispose();
+            }
+        }
+
+        internal static string StripTelnetIac(byte[] raw)
         {
             if (raw == null || raw.Length == 0)
             {
@@ -466,28 +463,285 @@ namespace LumiaRecPro.Services
             return Encoding.UTF8.GetString(clean.ToArray(), 0, clean.Count);
         }
 
-        private static string DescribeConnectionError(Exception ex, int port)
+        private static List<EndpointCandidate> BuildCandidateEndpoints(string safeHost, int safePort)
         {
-            string msg = ex.Message ?? string.Empty;
-            if (msg.IndexOf("refused", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                msg.IndexOf("отверг", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                msg.IndexOf("cannot be reached", StringComparison.OrdinalIgnoreCase) >= 0)
+            var list = new List<EndpointCandidate>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            int fallbackPort = safePort == 23 ? 9999 : 23;
+            AddCandidate(list, seen, safeHost, safePort);
+            AddCandidate(list, seen, safeHost, fallbackPort);
+
+            bool isLoopbackHost =
+                string.Equals(safeHost, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(safeHost, "localhost", StringComparison.OrdinalIgnoreCase);
+
+            if (isLoopbackHost)
+            {
+                try
+                {
+                    IReadOnlyList<HostName> hostNames = NetworkInformation.GetHostNames();
+                    if (hostNames != null)
+                    {
+                        for (int i = 0; i < hostNames.Count; i++)
+                        {
+                            HostName hn = hostNames[i];
+                            if (hn == null || hn.Type != HostNameType.Ipv4 || string.IsNullOrWhiteSpace(hn.CanonicalName))
+                            {
+                                continue;
+                            }
+
+                            string ip = hn.CanonicalName.Trim();
+                            if (string.Equals(ip, "127.0.0.1", StringComparison.OrdinalIgnoreCase) ||
+                                string.Equals(ip, "0.0.0.0", StringComparison.OrdinalIgnoreCase) ||
+                                ip.StartsWith("127.", StringComparison.OrdinalIgnoreCase) ||
+                                ip.StartsWith("169.254.", StringComparison.OrdinalIgnoreCase))
+                            {
+                                continue;
+                            }
+
+                            IPAddress parsed;
+                            if (!IPAddress.TryParse(ip, out parsed) || parsed.AddressFamily != AddressFamily.InterNetwork)
+                            {
+                                continue;
+                            }
+
+                            AddCandidate(list, seen, ip, safePort);
+                            AddCandidate(list, seen, ip, fallbackPort);
+                        }
+                    }
+                }
+                catch
+                {
+                    // Ignore NetworkInformation enumeration failure.
+                }
+            }
+
+            return list;
+        }
+
+        private static void AddCandidate(List<EndpointCandidate> list, HashSet<string> seen, string host, int port)
+        {
+            string key = string.Format(CultureInfo.InvariantCulture, "{0}:{1}", host, port);
+            if (seen.Add(key))
+            {
+                list.Add(new EndpointCandidate { Host = host, Port = port });
+            }
+        }
+
+        private static async Task<bool> WaitForFileAsync(StorageFolder folder, string fileName, int timeoutMs)
+        {
+            DateTime deadline = DateTime.UtcNow.AddMilliseconds(timeoutMs);
+            while (DateTime.UtcNow < deadline)
+            {
+                try
+                {
+                    IStorageItem item = await folder.TryGetItemAsync(fileName);
+                    if (item != null)
+                    {
+                        // Small settle delay so cmd.exe closes the redirected handle.
+                        await Task.Delay(50);
+                        return true;
+                    }
+                }
+                catch
+                {
+                    // Ignore transient storage check error.
+                }
+                await Task.Delay(120);
+            }
+            return false;
+        }
+
+        private static async Task<string> ReadTextFileSafeAsync(StorageFolder folder, string fileName)
+        {
+            try
+            {
+                IStorageItem item = await folder.TryGetItemAsync(fileName);
+                var file = item as StorageFile;
+                if (file == null)
+                {
+                    return string.Empty;
+                }
+
+                using (Stream stream = await file.OpenStreamForReadAsync())
+                {
+                    byte[] buffer = new byte[4096];
+                    int read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                    if (read <= 0)
+                    {
+                        return string.Empty;
+                    }
+                    return Encoding.UTF8.GetString(buffer, 0, read);
+                }
+            }
+            catch
+            {
+                return string.Empty;
+            }
+        }
+
+        private static async Task DeleteFileIfExistsAsync(StorageFolder folder, string fileName)
+        {
+            try
+            {
+                IStorageItem item = await folder.TryGetItemAsync(fileName);
+                if (item != null)
+                {
+                    await item.DeleteAsync(StorageDeleteOption.PermanentDelete);
+                }
+            }
+            catch
+            {
+                // Ignore delete error.
+            }
+        }
+
+        private static async Task CleanupDiagFilesAsync(StorageFolder folder)
+        {
+            await DeleteFileIfExistsAsync(folder, DiagDoneFileName);
+            await DeleteFileIfExistsAsync(folder, DiagProbeFileName);
+            await DeleteFileIfExistsAsync(folder, DiagWhereFileName);
+        }
+
+        private static string ExtractScreenCaptureFromProbe(string probeText)
+        {
+            if (string.IsNullOrEmpty(probeText))
+            {
+                return string.Empty;
+            }
+
+            string[] lines = probeText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim();
+                if (line.StartsWith("SC=", StringComparison.OrdinalIgnoreCase))
+                {
+                    string candidate = line.Substring(3).Trim().Trim('"');
+                    if (!string.IsNullOrEmpty(candidate))
+                    {
+                        return candidate;
+                    }
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static string ExtractFirstExeLine(string whereText)
+        {
+            if (string.IsNullOrEmpty(whereText))
+            {
+                return string.Empty;
+            }
+
+            string[] lines = whereText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string line = lines[i].Trim().Trim('"');
+                if (line.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    return line;
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static string BuildCompactSnippet(string raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw))
+            {
+                return string.Empty;
+            }
+
+            string single = raw.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (single.Length > 110)
+            {
+                return single.Substring(0, 110) + "...";
+            }
+            return single;
+        }
+
+        private static bool IsAccessDeniedError(Exception ex)
+        {
+            Exception cur = ex;
+            while (cur != null)
+            {
+                var sex = cur as SocketException;
+                if (sex != null && sex.SocketErrorCode == SocketError.AccessDenied)
+                {
+                    return true;
+                }
+                if (cur.HResult == unchecked((int)0x80070005) || cur.HResult == unchecked((int)0x8007271D))
+                {
+                    return true;
+                }
+                cur = cur.InnerException;
+            }
+            return false;
+        }
+
+        private static string FormatEndpointError(string host, int port, Exception ex)
+        {
+            Exception innermost = ex;
+            while (innermost.InnerException != null)
+            {
+                innermost = innermost.InnerException;
+            }
+
+            var sex = innermost as SocketException;
+            if (sex != null)
             {
                 return string.Format(
                     CultureInfo.InvariantCulture,
-                    "Не удалось подключиться к 127.0.0.1:{0}. Выполни команду CheckNetIsolation в CMD Injector (кнопка ниже) и убедись, что CMD Injector запущен.",
-                    port);
+                    "{0}:{1} → SocketError.{2} ({3}, 0x{4:X8})",
+                    host,
+                    port,
+                    sex.SocketErrorCode,
+                    (int)sex.SocketErrorCode,
+                    sex.HResult);
             }
 
-            if (ex is OperationCanceledException || msg.IndexOf("timed out", StringComparison.OrdinalIgnoreCase) >= 0)
+            return string.Format(
+                CultureInfo.InvariantCulture,
+                "{0}:{1} → {2}: {3} (0x{4:X8})",
+                host,
+                port,
+                innermost.GetType().Name,
+                innermost.Message,
+                innermost.HResult);
+        }
+
+        private static string BuildDiagnosticFailureMessage(List<string> endpointErrors, bool sawAccessDenied, bool sawCmdNoFile)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("Не удалось подключиться к CMD Injector.");
+
+            if (endpointErrors.Count > 0)
             {
-                return string.Format(
-                    CultureInfo.InvariantCulture,
-                    "Таймаут подключения к CMD Injector (127.0.0.1:{0}). Проверь запуск telnetd.exe и разрешение Loopback.",
-                    port);
+                sb.AppendLine("Проверено:");
+                for (int i = 0; i < endpointErrors.Count; i++)
+                {
+                    sb.Append("• ");
+                    sb.AppendLine(endpointErrors[i]);
+                }
             }
 
-            return "Ошибка подключения к CMD Injector: " + msg;
+            if (sawCmdNoFile)
+            {
+                sb.Append("TCP-порт ответил, но cmd.exe не смог создать файл проверки в LocalState — проверь права или перезагрузи телефон.");
+            }
+            else if (sawAccessDenied)
+            {
+                sb.Append("Loopback заблокирован (AccessDenied). Если CheckNetIsolation уже ответил «OK.», полностью закрой LumiaRec Pro (удерживай «Назад» → закрой карточку) и открой снова.");
+            }
+            else
+            {
+                sb.Append("1) Выполни CheckNetIsolation (кнопка выше). 2) Если уже выдало «OK.», полностью закрой LumiaRec Pro (через «Назад») и запусти заново. 3) Убедись, что в CMD Injector работает вкладка Terminal.");
+            }
+
+            return sb.ToString();
         }
     }
 }

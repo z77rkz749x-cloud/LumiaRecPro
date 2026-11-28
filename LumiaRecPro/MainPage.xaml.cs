@@ -1017,6 +1017,10 @@ namespace LumiaRecPro
 
                 LoopbackCommandBox.Text = res.LoopbackCommand;
 
+                string activeHost = !string.IsNullOrEmpty(res.ResolvedHost) ? res.ResolvedHost : _settings.TelnetHost;
+                int activePort = res.ResolvedPort > 0 ? res.ResolvedPort : _settings.TelnetPort;
+                DiagTelnetHostText.Text = string.Format(CultureInfo.InvariantCulture, "Telnet-мост ({0}:{1})", activeHost, activePort);
+
                 DiagTelnetText.Text = res.TelnetConnected ? "Подключено" : "Нет ответа";
                 DiagTelnetText.Foreground = new SolidColorBrush(
                     res.TelnetConnected
@@ -1031,7 +1035,7 @@ namespace LumiaRecPro
 
                 DiagDetailsText.Text = res.Details;
                 _isCmdReady = res.TelnetConnected && res.ScreenCaptureFound;
-                CmdSetupBanner.Visibility = res.TelnetConnected ? Visibility.Collapsed : Visibility.Visible;
+                CmdSetupBanner.Visibility = _isCmdReady ? Visibility.Collapsed : Visibility.Visible;
 
                 if (_isCmdReady)
                 {
@@ -1040,6 +1044,21 @@ namespace LumiaRecPro
                 }
                 else
                 {
+                    if (res.TelnetConnected && !res.ScreenCaptureFound)
+                    {
+                        CmdBannerTitleText.Text = "НЕ НАЙДЕН SCREENCAPTURE.EXE";
+                        CmdBannerBodyText.Text = "Telnet подключился к CMD Injector, но ScreenCapture.exe не найден. Проверь установку CMD Injector или путь во вкладке CMD.";
+                    }
+                    else
+                    {
+                        CmdBannerTitleText.Text = "ТРЕБУЕТСЯ РАЗРЕШЕНИЕ CMD INJECTOR";
+                        CmdBannerBodyText.Text = "Нажми кнопку ниже — команда Loopback скопируется сама и откроется CMD Injector (выполни её в Terminal один раз). Если уже выдало «OK.», полностью закрой и снова открой LumiaRec Pro.";
+                    }
+
+                    string reason = !string.IsNullOrEmpty(res.ErrorMessage) ? res.ErrorMessage : res.Details;
+                    CmdBannerReasonText.Text = reason ?? string.Empty;
+                    CmdBannerReasonText.Visibility = string.IsNullOrEmpty(reason) ? Visibility.Collapsed : Visibility.Visible;
+
                     HeaderStatusText.Text = "Нужен CMD";
                     HeaderStatusDot.Fill = new SolidColorBrush(Color.FromArgb(255, 229, 57, 53));
                     if (!silent && !string.IsNullOrEmpty(res.ErrorMessage))
@@ -1067,7 +1086,10 @@ namespace LumiaRecPro
                 ? _session.Telnet.GetLoopbackExemptionCommand()
                 : LoopbackCommandBox.Text;
             CopyTextToClipboard(cmd);
-            DiagDetailsText.Text = "Команда скопирована! Вставь её в CMD Injector -> Terminal.";
+            string msg = "Команда скопирована! Вставь её в CMD Injector → Terminal. После ответа «OK.» полностью закрой LumiaRec Pro (удерживай «Назад» → закрой) и открой заново.";
+            DiagDetailsText.Text = msg;
+            CmdBannerReasonText.Text = msg;
+            CmdBannerReasonText.Visibility = Visibility.Visible;
 
             bool launched = false;
             try

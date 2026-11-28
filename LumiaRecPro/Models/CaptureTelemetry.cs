@@ -30,6 +30,7 @@ namespace LumiaRecPro.Models
     {
         public bool TelnetConnected { get; set; }
         public bool ScreenCaptureFound { get; set; }
+        public string ResolvedHost { get; set; }
         public int ResolvedPort { get; set; }
         public string ResolvedScreenCapturePath { get; set; }
         public string PackageFamilyName { get; set; }

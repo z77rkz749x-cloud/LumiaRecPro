@@ -104,14 +104,40 @@ jobs:
           $depsOut = Join-Path $artDir "Dependencies\ARM"
           New-Item -ItemType Directory -Force -Path $artDir, $depsOut | Out-Null
 
-          $dest = Join-Path $artDir "LumiaRecPro_1.0.1.0_ARM32_signed.appx"
+          $dest = Join-Path $artDir "LumiaRecPro_1.0.2.0_ARM32_signed.appx"
           Copy-Item $pkg.FullName $dest -Force
 
           $depFiles = Get-ChildItem -Path "AppPackages" -Recurse -Filter "*.appx" |
             Where-Object { $_.FullName -match '[\\/]Dependencies[\\/]' }
+          $seenDeps = @{}
           foreach ($d in $depFiles) {
-            Copy-Item $d.FullName (Join-Path $depsOut $d.Name) -Force
-            Write-Host "Collected dependency: $($d.Name)"
+            $arch = ""
+            $depZip = [System.IO.Compression.ZipFile]::OpenRead($d.FullName)
+            try {
+              $mEntry = $depZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+              if ($mEntry) {
+                $sr = New-Object System.IO.StreamReader($mEntry.Open())
+                $mXml = $sr.ReadToEnd()
+                $sr.Close()
+                if ($mXml -match 'ProcessorArchitecture="([^"]+)"') {
+                  $arch = $Matches[1]
+                }
+              }
+            }
+            finally {
+              $depZip.Dispose()
+            }
+
+            if ($arch -eq "arm") {
+              if (-not $seenDeps.ContainsKey($d.Name)) {
+                Copy-Item $d.FullName (Join-Path $depsOut $d.Name) -Force
+                $seenDeps[$d.Name] = $true
+                Write-Host "Collected ARM32 dependency: $($d.Name) (arch=$arch, from=$($d.FullName))"
+              }
+            }
+            else {
+              Write-Host "Skipped non-ARM dependency: $($d.Name) (arch=$arch, from=$($d.FullName))"
+            }
           }
 
           $pfxPath = Join-Path $env:RUNNER_TEMP "LumiaRecPro.pfx"
@@ -167,7 +193,7 @@ jobs:
             Remove-Item -Path $pfxPath -Force -ErrorAction SilentlyContinue
           }
 
-          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.1.0_ARM32_Full.zip"
+          $fullBundleZip = Join-Path $artDir "LumiaRecPro_1.0.2.0_ARM32_Full.zip"
           $bundleStage = Join-Path $env:RUNNER_TEMP "LumiaRecPro_Full"
           New-Item -ItemType Directory -Force -Path $bundleStage | Out-Null
           Copy-Item $dest, $cerPath $bundleStage -Force
@@ -180,7 +206,7 @@ jobs:
         shell: pwsh
         run: |
           Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $dest = Join-Path "artifact" "LumiaRecPro_1.0.1.0_ARM32_signed.appx"
+          $dest = Join-Path "artifact" "LumiaRecPro_1.0.2.0_ARM32_signed.appx"
           if (-not (Test-Path $dest)) {
             Write-Error "Signed package missing: $dest"
             exit 1
@@ -241,6 +267,39 @@ jobs:
           }
           finally {
             $zip.Dispose()
+          }
+
+          $depsCheckDir = Join-Path "artifact" "Dependencies\ARM"
+          $collectedDeps = Get-ChildItem -Path $depsCheckDir -Filter "*.appx" -ErrorAction SilentlyContinue
+          Write-Host "Verified ARM32 dependency count: $($collectedDeps.Count)"
+          if (-not $collectedDeps -or $collectedDeps.Count -lt 3) {
+            Write-Error "Expected at least 3 ARM32 dependency .appx files under $depsCheckDir, found $($collectedDeps.Count)!"
+            exit 1
+          }
+          foreach ($depPkg in $collectedDeps) {
+            $depZip = [System.IO.Compression.ZipFile]::OpenRead($depPkg.FullName)
+            try {
+              $depManifest = $depZip.Entries | Where-Object { $_.FullName -eq "AppxManifest.xml" } | Select-Object -First 1
+              if (-not $depManifest) {
+                Write-Error "Missing AppxManifest.xml in dependency $($depPkg.Name)!"
+                exit 1
+              }
+              $depReader = New-Object System.IO.StreamReader($depManifest.Open())
+              $depXml = $depReader.ReadToEnd()
+              $depReader.Close()
+              $depArch = "unknown"
+              if ($depXml -match 'ProcessorArchitecture="([^"]+)"') {
+                $depArch = $Matches[1]
+              }
+              Write-Host "Verified dependency $($depPkg.Name): ProcessorArchitecture=$depArch ($($depPkg.Length) bytes)"
+              if ($depXml -notmatch 'ProcessorArchitecture="arm"') {
+                Write-Error "Dependency $($depPkg.Name) has non-ARM architecture ($depArch)!"
+                exit 1
+              }
+            }
+            finally {
+              $depZip.Dispose()
+            }
           }
 
       - name: Upload signed ARM32 .appx, certificate, and dependencies

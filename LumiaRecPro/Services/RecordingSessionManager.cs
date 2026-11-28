@@ -228,6 +228,10 @@ namespace LumiaRecPro.Services
                 return false;
             }
 
+            if (!string.IsNullOrEmpty(diag.ResolvedHost))
+            {
+                _activeSettings.TelnetHost = diag.ResolvedHost;
+            }
             if (diag.ResolvedPort > 0)
             {
                 _activeSettings.TelnetPort = diag.ResolvedPort;
@@ -298,7 +302,7 @@ namespace LumiaRecPro.Services
 
                 // Briefly verify capture_loop.bat started inside CMD Injector.
                 bool batchStarted = false;
-                DateTime startWaitDeadline = DateTime.UtcNow.AddMilliseconds(2500);
+                DateTime startWaitDeadline = DateTime.UtcNow.AddMilliseconds(3500);
                 while (DateTime.UtcNow < startWaitDeadline)
                 {
                     IStorageItem startedFlag = await _sessionFolder.TryGetItemAsync("started.flag");
@@ -433,6 +437,10 @@ namespace LumiaRecPro.Services
                 return 0;
             }
 
+            if (!string.IsNullOrEmpty(diag.ResolvedHost))
+            {
+                cfg.TelnetHost = diag.ResolvedHost;
+            }
             if (diag.ResolvedPort > 0)
             {
                 cfg.TelnetPort = diag.ResolvedPort;
@@ -478,8 +486,11 @@ namespace LumiaRecPro.Services
             }
 
             _state = RecorderState.Recording;
+            PersistentTelnetSession shotSession = null;
             try
             {
+                shotSession = await _telnet.OpenPersistentSessionAsync(cfg.TelnetHost, cfg.TelnetPort);
+
                 for (int i = 0; i < count; i++)
                 {
                     string fileName = count == 1
@@ -487,8 +498,8 @@ namespace LumiaRecPro.Services
                         : string.Format(CultureInfo.InvariantCulture, "LumiaShot_{0:yyyyMMdd_HHmmss}_{1}.jpg", DateTime.Now, i + 1);
 
                     string fullPath = Path.Combine(picsFolder.Path, fileName);
-                    string cmd = string.Format(CultureInfo.InvariantCulture, "\"{0}\" \"{1}\" & echo __SHOT^_DONE__", cfg.ScreenCapturePath, fullPath);
-                    await _telnet.ExecuteCommandAsync(cfg.TelnetHost, cfg.TelnetPort, cmd, 3000);
+                    string cmd = string.Format(CultureInfo.InvariantCulture, "\"{0}\" \"{1}\"", cfg.ScreenCapturePath, fullPath);
+                    await _telnet.ExecuteWithFlagAsync(shotSession, cmd, "lr_shot_done.flag", 3500);
                     await _cueService.PlayCueAsync(AudioCueKind.ShutterClick, cfg.EnableSoundCues);
                     captured++;
 
@@ -511,6 +522,17 @@ namespace LumiaRecPro.Services
             }
             finally
             {
+                if (shotSession != null)
+                {
+                    try
+                    {
+                        await shotSession.CloseGracefullyAsync();
+                    }
+                    catch
+                    {
+                        shotSession.Dispose();
+                    }
+                }
                 _state = RecorderState.Idle;
                 EmitTelemetry(new CaptureTelemetry { State = RecorderState.Idle, StatusMessage = "Готов к записи" });
             }
@@ -740,7 +762,7 @@ namespace LumiaRecPro.Services
             sb.AppendLine(">\"%DoneFlag%\" echo done");
             sb.AppendLine("goto :EOF");
 
-            await FileIO.WriteTextAsync(batFile, sb.ToString());
+            await FileIO.WriteBytesAsync(batFile, new UTF8Encoding(false).GetBytes(sb.ToString()));
             return batFile;
         }
 

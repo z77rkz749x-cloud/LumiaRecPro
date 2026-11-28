@@ -4,6 +4,7 @@ obj/
 AppPackages/
 BundleArtifacts/
 artifact/
+dist/
 out_*/
 .vs/
 *.user
