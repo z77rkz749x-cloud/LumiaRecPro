@@ -128,7 +128,7 @@ namespace LumiaRecPro.Services
                 {
                     var mrcAudioDef = new AudioEffectDefinition(
                         "Windows.Media.MixedRealityCapture.MixedRealityCaptureAudioEffect");
-                    await _capture.AddAudioEffectAsync(mrcAudioDef, MediaStreamType.Audio);
+                    await _capture.AddAudioEffectAsync(mrcAudioDef);
                 }
                 catch (Exception ex)
                 {
