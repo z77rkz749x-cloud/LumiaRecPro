@@ -365,12 +365,12 @@ namespace LumiaRecPro.Services
             uint shortEdge = Math.Min(srcWidth, srcHeight);
             double scale = shortEdge > maxShortEdge ? ((double)maxShortEdge / shortEdge) : 1.0;
 
-            uint w = (uint)Math.Round(srcWidth * scale);
-            uint h = (uint)Math.Round(srcHeight * scale);
+            uint rawW = (uint)Math.Round(srcWidth * scale);
+            uint rawH = (uint)Math.Round(srcHeight * scale);
 
-            // H.264 / MediaFoundation requires dimensions aligned to 4 for NV12 & hardware MFTs.
-            w = (w / 4) * 4;
-            h = (h / 4) * 4;
+            // H.264 / Qualcomm MFTs require macroblock (16px) alignment for NV12; keep exact 1080 for standard 1080p.
+            uint w = rawW == 1080 ? 1080 : (rawW / 16) * 16;
+            uint h = rawH == 1080 ? 1080 : (rawH / 16) * 16;
 
             if (w < 160) w = 160;
             if (h < 160) h = 160;
@@ -619,8 +619,70 @@ namespace LumiaRecPro.Services
             }
 
             string outputName = string.Format(CultureInfo.InvariantCulture, "LumiaRec_{0:yyyyMMdd_HHmmss}.mp4", DateTime.Now);
-            StorageFile dest = await sourceMp4.CopyAsync(outputFolder, outputName, NameCollisionOption.GenerateUniqueName);
-            return dest;
+            Exception lastCopyError = null;
+
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                try
+                {
+                    StorageFile copied = await sourceMp4.CopyAsync(outputFolder, outputName, NameCollisionOption.GenerateUniqueName);
+                    var copiedProps = await copied.GetBasicPropertiesAsync();
+                    if (copiedProps.Size > 1024)
+                    {
+                        return copied;
+                    }
+                    await TryDeleteQuietlyAsync(copied);
+                    lastCopyError = new InvalidOperationException("Скопированный MP4 оказался меньше 1 КБ.");
+                }
+                catch (Exception ex)
+                {
+                    lastCopyError = ex;
+                }
+
+                await Task.Delay(250);
+            }
+
+            AppLogger.Warn("CopyAsync не смог перенести MP4 (" + (lastCopyError != null ? lastCopyError.Message : "unknown") + "), пробуем потоковое копирование...");
+
+            Exception lastStreamError = null;
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                StorageFile destFile = null;
+                try
+                {
+                    destFile = await outputFolder.CreateFileAsync(outputName, CreationCollisionOption.GenerateUniqueName);
+                    byte[] buffer = new byte[131072];
+
+                    using (Stream srcStream = await sourceMp4.OpenStreamForReadAsync())
+                    using (Stream dstStream = await destFile.OpenStreamForWriteAsync())
+                    {
+                        int read;
+                        while ((read = await srcStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                        {
+                            await dstStream.WriteAsync(buffer, 0, read);
+                        }
+                        await dstStream.FlushAsync();
+                    }
+
+                    var props = await destFile.GetBasicPropertiesAsync();
+                    if (props.Size > 1024)
+                    {
+                        return destFile;
+                    }
+
+                    await TryDeleteQuietlyAsync(destFile);
+                    lastStreamError = new InvalidOperationException("Потоковая копия MP4 пуста.");
+                }
+                catch (Exception ex)
+                {
+                    lastStreamError = ex;
+                    await TryDeleteQuietlyAsync(destFile);
+                }
+
+                await Task.Delay(250);
+            }
+
+            throw lastStreamError ?? lastCopyError ?? new IOException("Не удалось сохранить MP4 в библиотеку Видео.");
         }
 
         private static double ClampDouble(double v, double min, double max)
