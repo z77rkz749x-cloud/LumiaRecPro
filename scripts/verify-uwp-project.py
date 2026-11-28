@@ -28,6 +28,8 @@ EXPECTED_PNGS = {
     "Assets/Wide310x150Logo.png": (310, 150),
     "Assets/Square310x310Logo.png": (310, 310),
     "Assets/SplashScreen.png": (620, 300),
+    "Assets/BadgeLogo.png": (24, 24),
+    "Assets/BadgeLogo.scale-200.png": (48, 48),
 }
 
 errors = []
@@ -221,11 +223,11 @@ def check_manifest(known_targets):
             found_app = True
             if el.attrib.get("EntryPoint") != "LumiaRecPro.App":
                 err("Package.appxmanifest Application EntryPoint must be LumiaRecPro.App")
-        elif tag in ("Logo", "VisualElements", "DefaultTile", "SplashScreen"):
+        elif tag in ("Logo", "VisualElements", "DefaultTile", "SplashScreen", "LockScreen"):
             attrs_to_check = []
             if tag == "Logo" and el.text:
                 attrs_to_check.append(el.text.strip())
-            for k in ("Square150x150Logo", "Square44x44Logo", "Wide310x150Logo", "Square71x71Logo", "Square310x310Logo", "Image"):
+            for k in ("Square150x150Logo", "Square44x44Logo", "Wide310x150Logo", "Square71x71Logo", "Square310x310Logo", "Image", "BadgeLogo"):
                 if k in el.attrib:
                     attrs_to_check.append(el.attrib[k])
             for asset_rel in attrs_to_check:

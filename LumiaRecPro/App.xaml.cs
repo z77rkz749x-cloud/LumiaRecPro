@@ -22,7 +22,27 @@ namespace LumiaRecPro
         {
             this.InitializeComponent();
             this.Suspending += OnSuspending;
+            this.Resuming += OnResuming;
             this.UnhandledException += OnUnhandledException;
+        }
+
+        private async void OnResuming(object sender, object e)
+        {
+            try
+            {
+                if (RecordingSessionManager.Instance.State == RecorderState.Recording)
+                {
+                    RecordingSessionManager.Instance.ForceTelemetryRefresh();
+                }
+                else
+                {
+                    await RecordingSessionManager.Instance.TryReattachActiveSessionAsync();
+                }
+            }
+            catch
+            {
+                // Ignore resume refresh errors.
+            }
         }
 
         private void OnUnhandledException(object sender, Windows.UI.Xaml.UnhandledExceptionEventArgs e)
@@ -194,7 +214,7 @@ namespace LumiaRecPro
             {
                 if (RecordingSessionManager.Instance.State == RecorderState.Recording)
                 {
-                    AppLogger.Info("Приложение свёрнуто, активна запись через внешний процесс CMD Injector.");
+                    AppLogger.Info("Приложение свёрнуто, запись продолжается в независимом фоновом процессе.");
                 }
             }
             finally

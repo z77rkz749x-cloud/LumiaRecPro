@@ -12,6 +12,7 @@ using Windows.Storage;
 using Windows.Storage.Streams;
 using Windows.UI;
 using Windows.UI.Core;
+using Windows.UI.ViewManagement;
 using Windows.UI.Xaml;
 using Windows.UI.Xaml.Controls;
 using Windows.UI.Xaml.Controls.Primitives;
@@ -35,6 +36,7 @@ namespace LumiaRecPro
         private bool _isTrimming;
         private bool _isPulseActive;
         private bool _isCmdReady;
+        private bool _isStatusBarRecShown;
 
         public MainPage()
         {
@@ -92,7 +94,11 @@ namespace LumiaRecPro
                 }
 #endif
 
-                await CheckPendingRecoveryAsync();
+                bool reattached = await _session.TryReattachActiveSessionAsync();
+                if (!reattached)
+                {
+                    await CheckPendingRecoveryAsync();
+                }
                 await RefreshLibraryAsync();
                 var unused = RunDiagnosticsAsync(true);
 
@@ -141,6 +147,10 @@ namespace LumiaRecPro
             if (_session.State == RecorderState.Recording)
             {
                 _session.ForceTelemetryRefresh();
+            }
+            else
+            {
+                var unusedReattach = _session.TryReattachActiveSessionAsync();
             }
         }
 
@@ -385,6 +395,9 @@ namespace LumiaRecPro
                 StateBadgeText.Text = "ЗАПИСЬ";
                 StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 229, 57, 53));
 
+                string compactTimer = FormatCompactTimer(t.Elapsed);
+                UpdateTopBarRecordingIndicator(true, compactTimer, t.EffectiveFps);
+
                 TimerText.Text = FormatTimer(t.Elapsed);
                 TelemetryFramesText.Text = t.FrameCount.ToString(CultureInfo.InvariantCulture);
                 TelemetryFpsText.Text = string.Format(CultureInfo.InvariantCulture, "{0:0.0}", t.EffectiveFps);
@@ -410,6 +423,7 @@ namespace LumiaRecPro
             else if (t.State == RecorderState.Stopping)
             {
                 SetPulseActive(false);
+                UpdateTopBarRecordingIndicator(false, "00:00", 0.0);
                 ShutterButton.IsEnabled = false;
                 StateBadgeText.Text = "СТОП";
                 StateBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 255, 179, 0));
@@ -418,6 +432,7 @@ namespace LumiaRecPro
             else if (t.State == RecorderState.Encoding)
             {
                 SetPulseActive(false);
+                UpdateTopBarRecordingIndicator(false, "00:00", 0.0);
                 ShutterButton.IsEnabled = false;
                 QuickShotButton.IsEnabled = false;
                 QuickBurstButton.IsEnabled = false;
@@ -434,6 +449,7 @@ namespace LumiaRecPro
             else
             {
                 SetPulseActive(false);
+                UpdateTopBarRecordingIndicator(false, "00:00", 0.0);
                 ShutterRecLabel.Visibility = Visibility.Visible;
                 ShutterStopSquare.Visibility = Visibility.Collapsed;
                 ShutterButton.IsEnabled = true;
@@ -448,6 +464,76 @@ namespace LumiaRecPro
                     RecorderHintText.Text = t.StatusMessage;
                 }
             }
+        }
+
+        private async void UpdateTopBarRecordingIndicator(bool isRecording, string compactTimer, double fps)
+        {
+            if (HeaderRecPill != null)
+            {
+                HeaderRecPill.Visibility = isRecording ? Visibility.Visible : Visibility.Collapsed;
+            }
+            if (HeaderRecTimeText != null && isRecording)
+            {
+                HeaderRecTimeText.Text = "REC " + (compactTimer ?? "00:00");
+            }
+
+#if HAS_WINDOWS_MOBILE
+            if (ApiInformation.IsTypePresent("Windows.UI.ViewManagement.StatusBar"))
+            {
+                try
+                {
+                    var statusBar = StatusBar.GetForCurrentView();
+                    if (statusBar == null)
+                    {
+                        return;
+                    }
+
+                    if (isRecording)
+                    {
+                        statusBar.BackgroundColor = Color.FromArgb(255, 165, 22, 26);
+                        statusBar.BackgroundOpacity = 1.0;
+                        statusBar.ForegroundColor = Colors.White;
+                        statusBar.ProgressIndicator.ProgressValue = 0;
+                        statusBar.ProgressIndicator.Text = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "● REC {0} • {1:0} FPS",
+                            compactTimer ?? "00:00",
+                            fps);
+
+                        if (!_isStatusBarRecShown)
+                        {
+                            _isStatusBarRecShown = true;
+                            await statusBar.ProgressIndicator.ShowAsync();
+                        }
+                    }
+                    else if (_isStatusBarRecShown)
+                    {
+                        _isStatusBarRecShown = false;
+                        statusBar.BackgroundColor = Color.FromArgb(255, 9, 11, 16);
+                        statusBar.BackgroundOpacity = 1.0;
+                        statusBar.ForegroundColor = Color.FromArgb(255, 220, 230, 245);
+                        await statusBar.ProgressIndicator.HideAsync();
+                    }
+                }
+                catch
+                {
+                    // Ignore StatusBar update errors.
+                }
+            }
+#endif
+        }
+
+        private static string FormatCompactTimer(TimeSpan elapsed)
+        {
+            if (elapsed < TimeSpan.Zero)
+            {
+                elapsed = TimeSpan.Zero;
+            }
+            if (elapsed.TotalHours >= 1.0)
+            {
+                return elapsed.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+            }
+            return string.Format(CultureInfo.InvariantCulture, "{0:00}:{1:00}", (int)elapsed.TotalMinutes, elapsed.Seconds);
         }
 
         private void SetPulseActive(bool active)

@@ -19,6 +19,8 @@ ASSETS = [
     ("Wide310x150Logo.png", 310, 150),
     ("Square310x310Logo.png", 310, 310),
     ("SplashScreen.png", 620, 300),
+    ("BadgeLogo.png", 24, 24),
+    ("BadgeLogo.scale-200.png", 48, 48),
 ]
 
 
@@ -176,12 +178,47 @@ def render_asset(width, height, is_wide=False):
     return bytes(buf)
 
 
+def render_badge(width, height):
+    """Render monochrome white recording dot + ring (alpha-only) for W10M StatusBar BadgeLogo."""
+    buf = bytearray(width * height * 4)
+    cx = (width - 1) * 0.5
+    cy = (height - 1) * 0.5
+    unit = float(min(width, height))
+
+    ring_r = unit * 0.40
+    ring_half_w = max(0.85, unit * 0.055)
+    dot_r = unit * 0.21
+
+    for y in range(height):
+        row_off = y * width * 4
+        dy = y - cy
+        for x in range(width):
+            dx = x - cx
+            dist = math.hypot(dx, dy)
+
+            a_dot = 1.0 - smoothstep(-0.7, 0.7, dist - dot_r)
+            d_ring = abs(dist - ring_r) - ring_half_w
+            a_ring = 1.0 - smoothstep(-0.7, 0.7, d_ring)
+            alpha = clamp(max(a_dot, a_ring))
+
+            idx_px = row_off + x * 4
+            buf[idx_px] = 255
+            buf[idx_px + 1] = 255
+            buf[idx_px + 2] = 255
+            buf[idx_px + 3] = int(round(alpha * 255.0))
+
+    return bytes(buf)
+
+
 def main():
     os.makedirs(ASSETS_DIR, exist_ok=True)
     for name, w, h in ASSETS:
         out_path = os.path.join(ASSETS_DIR, name)
-        is_wide = w > h * 1.4
-        rgba = render_asset(w, h, is_wide=is_wide)
+        if name.startswith("BadgeLogo"):
+            rgba = render_badge(w, h)
+        else:
+            is_wide = w > h * 1.4
+            rgba = render_asset(w, h, is_wide=is_wide)
         write_png(out_path, w, h, rgba)
         print(f"Generated {name} ({w}x{h}) -> {os.path.getsize(out_path)} bytes")
 

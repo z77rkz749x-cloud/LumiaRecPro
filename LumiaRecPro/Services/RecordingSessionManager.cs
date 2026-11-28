@@ -26,6 +26,7 @@ namespace LumiaRecPro.Services
         private const string EngineLogFileName = "engine_log.txt";
         private const string MuxLogFileName = "mux_log.txt";
         private const string MuxDoneFileName = "mux_done.flag";
+        private const string SessionMetaFileName = "session_meta.txt";
         private const int MaxCaptureFrames = 5000;
         private static readonly Encoding Utf8NoBom = new UTF8Encoding(false);
 
@@ -64,6 +65,9 @@ namespace LumiaRecPro.Services
         private double _cachedNativeMb;
         private string _cachedNativeResText = string.Empty;
         private string _cachedNativeTierText = string.Empty;
+        private int _lastPolledNativeFrames = -1;
+        private DateTimeOffset _lastPolledStatusModified = DateTimeOffset.MinValue;
+        private int _staleStatusTicks;
 
         public event EventHandler<CaptureTelemetry> TelemetryUpdated;
         public event EventHandler<StorageFile> RecordingCompleted;
@@ -350,6 +354,9 @@ namespace LumiaRecPro.Services
             _cachedNativeMb = 0;
             _cachedNativeResText = _activeSettings.GetResolutionLabel();
             _cachedNativeTierText = _activeSettings.CaptureMode == CaptureEngineMode.NativeGpuH264 ? "GPU" : "Legacy";
+            _lastPolledNativeFrames = -1;
+            _lastPolledStatusModified = DateTimeOffset.MinValue;
+            _staleStatusTicks = 0;
 
             // Step 1: Verify CMD Injector connectivity.
             DiagnosticResult diag = await _telnet.TestAndDiagnoseAsync(
@@ -470,7 +477,7 @@ namespace LumiaRecPro.Services
                     int bitrateBps = Math.Max(1, _activeSettings.BitrateMbps) * 1000000;
                     string engineCmd = string.Format(
                         CultureInfo.InvariantCulture,
-                        "\"{0}\" --out \"{1}\" --status \"{2}\" --stop \"{3}\" --done \"{4}\" --log \"{5}\" --res {6} --fps {7} --bitrate {8} --maxsec {9} --speed {10:0.##}",
+                        "\"{0}\" --detach --out \"{1}\" --status \"{2}\" --stop \"{3}\" --done \"{4}\" --log \"{5}\" --res {6} --fps {7} --bitrate {8} --maxsec {9} --speed {10:0.##}",
                         engineExePath,
                         rawMp4Path,
                         statusPath,
@@ -483,7 +490,7 @@ namespace LumiaRecPro.Services
                         _activeSettings.MaxDurationSeconds,
                         _activeSettings.SpeedMultiplier);
 
-                    AppLogger.Info("Запуск GPU H.264: " + _activeSettings.GetSummaryText());
+                    AppLogger.Info("Запуск независимого GPU H.264: " + _activeSettings.GetSummaryText());
                     await _captureTelnetSession.SendLineAsync(engineCmd);
 
                     bool engineStarted = false;
@@ -529,15 +536,16 @@ namespace LumiaRecPro.Services
                         return false;
                     }
 
-                    // Parse initial telemetry status
+                    // Detach confirmed: close the launcher telnet socket immediately so suspending/exiting the app never terminates recording.
+                    await CloseCaptureTelnetSessionAsync();
                     await PollNativeStatusAsync();
                 }
                 else
                 {
                     _isNativeEngineSession = false;
                     StorageFile batchFile = await WriteLegacyCaptureBatchAsync(_sessionFolder, _activeSettings);
-                    string launchCmd = string.Format(CultureInfo.InvariantCulture, "call \"{0}\"", batchFile.Path);
-                    AppLogger.Info("Запуск Legacy-захвата (ScreenCapture.exe)...");
+                    string launchCmd = string.Format(CultureInfo.InvariantCulture, "start \"\" /b cmd.exe /c \"{0}\"", batchFile.Path);
+                    AppLogger.Info("Запуск независимого Legacy-захвата (ScreenCapture.exe)...");
                     await _captureTelnetSession.SendLineAsync(launchCmd);
 
                     bool batchStarted = false;
@@ -556,14 +564,20 @@ namespace LumiaRecPro.Services
                     {
                         AppLogger.Warn("started.flag пока не создан (продолжаем, медленный отклик cmd.exe).");
                     }
+                    await CloseCaptureTelnetSessionAsync();
                 }
 
                 _recordStartUtc = DateTime.UtcNow;
                 _state = RecorderState.Recording;
+                await WriteSessionMetaAsync(_sessionFolder, _recordStartUtc, wantNativeEngine, _activeSettings, audioOk);
 
                 if (_activeSettings.ShowNotifications)
                 {
                     ToastNotificationHelper.ShowRecordingToast(_activeSettings.GetSummaryText());
+                }
+                else
+                {
+                    ToastNotificationHelper.UpdateRecordingBadge(true);
                 }
 
                 if (_telemetryTimer != null)
@@ -690,6 +704,10 @@ namespace LumiaRecPro.Services
                 }
 
                 StorageFile audioFile = await _audioRecorder.StopAsync();
+                if (audioFile == null)
+                {
+                    audioFile = await FindValidAudioInFolderAsync(_sessionFolder, "mic_audio.m4a");
+                }
 
                 EmitTelemetry(new CaptureTelemetry
                 {
@@ -1033,6 +1051,186 @@ namespace LumiaRecPro.Services
             }
         }
 
+        public async Task<bool> TryReattachActiveSessionAsync()
+        {
+            if (_state == RecorderState.Recording)
+            {
+                ForceTelemetryRefresh();
+                return true;
+            }
+
+            if (_state != RecorderState.Idle && _state != RecorderState.Error)
+            {
+                return false;
+            }
+
+            try
+            {
+                IStorageItem folderItem = await ApplicationData.Current.LocalFolder.TryGetItemAsync(SessionFolderName);
+                var folder = folderItem as StorageFolder;
+                if (folder == null)
+                {
+                    return false;
+                }
+
+                IStorageItem doneItem = await folder.TryGetItemAsync("done.flag");
+                IStorageItem stopItem = await folder.TryGetItemAsync("stop.flag");
+                if (doneItem != null || stopItem != null)
+                {
+                    return false;
+                }
+
+                string metaText = await ReadSessionTextFileAsync(folder, SessionMetaFileName);
+                IStorageItem statusItem = await folder.TryGetItemAsync(EngineStatusFileName);
+                var statusFile = statusItem as StorageFile;
+
+                if (statusFile != null)
+                {
+                    bool isAlive = false;
+                    var props = await statusFile.GetBasicPropertiesAsync();
+                    TimeSpan age = DateTimeOffset.UtcNow - props.DateModified;
+                    if (age.TotalSeconds >= -5.0 && age.TotalSeconds <= 15.0)
+                    {
+                        isAlive = true;
+                    }
+                    else
+                    {
+                        string snap1 = await ReadSessionTextFileAsync(folder, EngineStatusFileName);
+                        await Task.Delay(450);
+                        string snap2 = await ReadSessionTextFileAsync(folder, EngineStatusFileName);
+                        int f1 = 0;
+                        int f2 = 0;
+                        int.TryParse(ParseKeyValue(snap1, "frames"), NumberStyles.Integer, CultureInfo.InvariantCulture, out f1);
+                        int.TryParse(ParseKeyValue(snap2, "frames"), NumberStyles.Integer, CultureInfo.InvariantCulture, out f2);
+                        if (f2 > f1 && f2 > 0)
+                        {
+                            isAlive = true;
+                        }
+                    }
+
+                    if (!isAlive)
+                    {
+                        return false;
+                    }
+
+                    _sessionFolder = folder;
+                    _isNativeEngineSession = true;
+                    _isStopping = false;
+                    _autoStopTriggered = false;
+                    _lastPolledNativeFrames = -1;
+                    _lastPolledStatusModified = DateTimeOffset.MinValue;
+                    _staleStatusTicks = 0;
+
+                    _activeSettings = RecorderSettings.Load();
+                    string savedHost = ParseKeyValue(metaText, "host");
+                    if (!string.IsNullOrEmpty(savedHost))
+                    {
+                        _activeSettings.TelnetHost = savedHost;
+                    }
+                    int savedPort;
+                    if (int.TryParse(ParseKeyValue(metaText, "port"), NumberStyles.Integer, CultureInfo.InvariantCulture, out savedPort) && savedPort > 0)
+                    {
+                        _activeSettings.TelnetPort = savedPort;
+                    }
+
+                    string statusText = await ReadSessionTextFileAsync(folder, EngineStatusFileName);
+                    long startTicks;
+                    if (long.TryParse(ParseKeyValue(metaText, "start_utc_ticks"), NumberStyles.Integer, CultureInfo.InvariantCulture, out startTicks) && startTicks > 0)
+                    {
+                        _recordStartUtc = new DateTime(startTicks, DateTimeKind.Utc);
+                    }
+                    else
+                    {
+                        double elapsedMs = 0.0;
+                        double.TryParse(ParseKeyValue(statusText, "elapsed_ms"), NumberStyles.Float, CultureInfo.InvariantCulture, out elapsedMs);
+                        _recordStartUtc = DateTime.UtcNow.AddMilliseconds(-Math.Max(0.0, elapsedMs));
+                    }
+
+                    await AcquireBackgroundResourcesAsync();
+                    await PollNativeStatusAsync();
+
+                    _state = RecorderState.Recording;
+                    if (_telemetryTimer != null)
+                    {
+                        _telemetryTimer.Start();
+                    }
+
+                    ToastNotificationHelper.UpdateRecordingBadge(true);
+
+                    EmitTelemetry(new CaptureTelemetry
+                    {
+                        State = RecorderState.Recording,
+                        Elapsed = DateTime.UtcNow - _recordStartUtc,
+                        FrameCount = _cachedNativeFrames,
+                        EffectiveFps = _cachedNativeFps,
+                        BufferMegabytes = _cachedNativeMb,
+                        IsAudioRecording = _audioRecorder.IsRecording,
+                        IsBackgroundActive = true,
+                        ActiveResolutionText = _cachedNativeResText,
+                        EngineTierText = _cachedNativeTierText,
+                        StatusMessage = string.Format(
+                            CultureInfo.InvariantCulture,
+                            "Запись {0} ({1}) • {2:0.0} FPS",
+                            _cachedNativeResText,
+                            _cachedNativeTierText,
+                            _cachedNativeFps)
+                    });
+
+                    AppLogger.Info("Восстановлена связь с активным фоновым процессом записи.");
+                    return true;
+                }
+
+                // Check active detached Legacy batch session as well
+                IStorageItem startedItem = await folder.TryGetItemAsync("started.flag");
+                IStorageItem logItem = await folder.TryGetItemAsync("frames.log");
+                var logFile = logItem as StorageFile;
+                if (startedItem != null && logFile != null)
+                {
+                    var logProps = await logFile.GetBasicPropertiesAsync();
+                    TimeSpan logAge = DateTimeOffset.UtcNow - logProps.DateModified;
+                    if (logAge.TotalSeconds >= -5.0 && logAge.TotalSeconds <= 15.0)
+                    {
+                        _sessionFolder = folder;
+                        _isNativeEngineSession = false;
+                        _isStopping = false;
+                        _autoStopTriggered = false;
+                        _countedFrameNames.Clear();
+                        _cachedFrameBytes = 0;
+                        _telemetryTickCount = 0;
+                        _activeSettings = RecorderSettings.Load();
+
+                        long startTicks;
+                        if (long.TryParse(ParseKeyValue(metaText, "start_utc_ticks"), NumberStyles.Integer, CultureInfo.InvariantCulture, out startTicks) && startTicks > 0)
+                        {
+                            _recordStartUtc = new DateTime(startTicks, DateTimeKind.Utc);
+                        }
+                        else
+                        {
+                            _recordStartUtc = logFile.DateCreated.UtcDateTime;
+                        }
+
+                        await AcquireBackgroundResourcesAsync();
+                        _state = RecorderState.Recording;
+                        if (_telemetryTimer != null)
+                        {
+                            _telemetryTimer.Start();
+                        }
+
+                        ToastNotificationHelper.UpdateRecordingBadge(true);
+                        ForceTelemetryRefresh();
+                        AppLogger.Info("Восстановлена связь с активной Legacy-записью.");
+                        return true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                AppLogger.Warn("Ошибка проверки активной фоновой сессии: " + ex.Message);
+            }
+
+            return false;
+        }
+
         private async void TelemetryTimer_Tick(object sender, object e)
         {
             if (_state != RecorderState.Recording || _sessionFolder == null)
@@ -1051,14 +1249,14 @@ namespace LumiaRecPro.Services
                     return;
                 }
 
-                // Check if native engine already finished (e.g. reached --maxsec)
+                // Check if native engine already finished (e.g. reached --maxsec) or stalled unexpectedly
                 try
                 {
                     IStorageItem doneItem = await _sessionFolder.TryGetItemAsync("done.flag");
                     if (doneItem != null && !_autoStopTriggered && !_isStopping)
                     {
                         _autoStopTriggered = true;
-                        AppLogger.Info("Движок завершил запись по лимиту времени.");
+                        AppLogger.Info("Движок завершил запись в фоне.");
                         await StopRecordingAsync();
                         return;
                     }
@@ -1066,6 +1264,14 @@ namespace LumiaRecPro.Services
                 catch
                 {
                     // Ignore transient check error.
+                }
+
+                if (_staleStatusTicks >= 20 && !_autoStopTriggered && !_isStopping)
+                {
+                    _autoStopTriggered = true;
+                    AppLogger.Warn("Статус движка не обновлялся >10 сек, пробуем сохранить запись...");
+                    await StopRecordingAsync();
+                    return;
                 }
 
                 EmitTelemetry(new CaptureTelemetry
@@ -1076,7 +1282,7 @@ namespace LumiaRecPro.Services
                     EffectiveFps = _cachedNativeFps,
                     BufferMegabytes = _cachedNativeMb,
                     IsAudioRecording = _audioRecorder.IsRecording,
-                    IsBackgroundActive = _extSession != null,
+                    IsBackgroundActive = true,
                     ActiveResolutionText = _cachedNativeResText,
                     EngineTierText = _cachedNativeTierText,
                     StatusMessage = string.Format(
@@ -1166,9 +1372,26 @@ namespace LumiaRecPro.Services
                 return;
             }
 
+            DateTimeOffset modified = _lastPolledStatusModified;
+            try
+            {
+                IStorageItem item = await _sessionFolder.TryGetItemAsync(EngineStatusFileName);
+                var sf = item as StorageFile;
+                if (sf != null)
+                {
+                    var props = await sf.GetBasicPropertiesAsync();
+                    modified = props.DateModified;
+                }
+            }
+            catch
+            {
+                // Ignore property read race.
+            }
+
             string text = await ReadSessionTextFileAsync(_sessionFolder, EngineStatusFileName);
             if (string.IsNullOrEmpty(text))
             {
+                _staleStatusTicks++;
                 return;
             }
 
@@ -1202,6 +1425,54 @@ namespace LumiaRecPro.Services
             {
                 _cachedNativeTierText = tierName;
             }
+
+            if (_cachedNativeFrames != _lastPolledNativeFrames || modified != _lastPolledStatusModified)
+            {
+                _lastPolledNativeFrames = _cachedNativeFrames;
+                _lastPolledStatusModified = modified;
+                _staleStatusTicks = 0;
+            }
+            else
+            {
+                _staleStatusTicks++;
+            }
+        }
+
+        private static async Task WriteSessionMetaAsync(
+            StorageFolder folder,
+            DateTime startUtc,
+            bool isNative,
+            RecorderSettings settings,
+            bool micActive)
+        {
+            if (folder == null)
+            {
+                return;
+            }
+            try
+            {
+                StorageFile file = await folder.CreateFileAsync(SessionMetaFileName, CreationCollisionOption.ReplaceExisting);
+                var sb = new StringBuilder();
+                sb.AppendLine("start_utc_ticks=" + startUtc.Ticks.ToString(CultureInfo.InvariantCulture));
+                sb.AppendLine("mode=" + (isNative ? "native" : "legacy"));
+                sb.AppendLine("mic=" + (micActive ? "1" : "0"));
+                if (settings != null)
+                {
+                    sb.AppendLine("host=" + (settings.TelnetHost ?? "127.0.0.1"));
+                    sb.AppendLine("port=" + settings.TelnetPort.ToString(CultureInfo.InvariantCulture));
+                    sb.AppendLine("summary=" + settings.GetSummaryText());
+                }
+                await FileIO.WriteBytesAsync(file, Utf8NoBom.GetBytes(sb.ToString()));
+            }
+            catch
+            {
+                // Ignore metadata write error.
+            }
+        }
+
+        private static async Task<StorageFile> FindValidAudioInFolderAsync(StorageFolder folder, string fileName)
+        {
+            return await FindValidMp4InFolderAsync(folder, fileName);
         }
 
         private static async Task<StorageFile> WriteLegacyCaptureBatchAsync(StorageFolder sessionFolder, RecorderSettings settings)

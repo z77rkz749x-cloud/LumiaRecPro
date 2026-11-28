@@ -23,8 +23,30 @@ namespace LumiaRecPro.Services
                 .Replace("'", "&apos;");
         }
 
+        public static void UpdateRecordingBadge(bool active)
+        {
+            try
+            {
+                var updater = BadgeUpdateManager.CreateBadgeUpdaterForApplication();
+                if (!active)
+                {
+                    updater.Clear();
+                    return;
+                }
+
+                var doc = new XmlDocument();
+                doc.LoadXml("<badge value=\"activity\" />");
+                updater.Update(new BadgeNotification(doc));
+            }
+            catch
+            {
+                // Ignore badge update failures on restricted shell states.
+            }
+        }
+
         public static void ShowRecordingToast(string profileSummary)
         {
+            UpdateRecordingBadge(true);
             try
             {
                 string safeSummary = EscapeXml(profileSummary ?? "Идёт захват экрана");
@@ -33,7 +55,7 @@ namespace LumiaRecPro.Services
                     "<toast launch=\"action=open_recorder\">" +
                     "  <visual>" +
                     "    <binding template=\"ToastGeneric\">" +
-                    "      <text>Идёт запись экрана — LumiaRec Pro</text>" +
+                    "      <text>● Идёт запись экрана — LumiaRec Pro</text>" +
                     "      <text>{0}</text>" +
                     "    </binding>" +
                     "  </visual>" +
@@ -59,6 +81,7 @@ namespace LumiaRecPro.Services
 
         public static void ClearRecordingToast()
         {
+            UpdateRecordingBadge(false);
             try
             {
                 ToastNotificationManager.History.Remove(ActiveRecordingTag);

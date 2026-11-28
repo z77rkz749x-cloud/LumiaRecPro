@@ -1155,17 +1155,23 @@ static int RunCaptureMode(int argc, wchar_t* argv[]) {
     int maxSeconds = 0;
     double speed = 1.0;
 
-    for (int i = 1; i + 1 < argc; i += 2) {
-        if (wcscmp(argv[i], L"--out") == 0) outPath = argv[i + 1];
-        else if (wcscmp(argv[i], L"--status") == 0) statusPath = argv[i + 1];
-        else if (wcscmp(argv[i], L"--stop") == 0) stopFlagPath = argv[i + 1];
-        else if (wcscmp(argv[i], L"--done") == 0) doneFlagPath = argv[i + 1];
-        else if (wcscmp(argv[i], L"--log") == 0) logPath = argv[i + 1];
-        else if (wcscmp(argv[i], L"--res") == 0) resPreset = _wtoi(argv[i + 1]);
-        else if (wcscmp(argv[i], L"--fps") == 0) targetFps = (UINT)_wtoi(argv[i + 1]);
-        else if (wcscmp(argv[i], L"--bitrate") == 0) bitrateBps = (UINT)_wtoi(argv[i + 1]);
-        else if (wcscmp(argv[i], L"--maxsec") == 0) maxSeconds = _wtoi(argv[i + 1]);
-        else if (wcscmp(argv[i], L"--speed") == 0) speed = _wtof(argv[i + 1]);
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--detach") == 0) {
+            continue;
+        }
+        if (i + 1 >= argc) {
+            break;
+        }
+        if (wcscmp(argv[i], L"--out") == 0) outPath = argv[++i];
+        else if (wcscmp(argv[i], L"--status") == 0) statusPath = argv[++i];
+        else if (wcscmp(argv[i], L"--stop") == 0) stopFlagPath = argv[++i];
+        else if (wcscmp(argv[i], L"--done") == 0) doneFlagPath = argv[++i];
+        else if (wcscmp(argv[i], L"--log") == 0) logPath = argv[++i];
+        else if (wcscmp(argv[i], L"--res") == 0) resPreset = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--fps") == 0) targetFps = (UINT)_wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--bitrate") == 0) bitrateBps = (UINT)_wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--maxsec") == 0) maxSeconds = _wtoi(argv[++i]);
+        else if (wcscmp(argv[i], L"--speed") == 0) speed = _wtof(argv[++i]);
     }
 
     if (targetFps < 1) targetFps = 1;
@@ -1618,9 +1624,67 @@ mux_fail:
     return 5;
 }
 
+static void AppendQuotedArgW(wchar_t* dst, size_t dstChars, const wchar_t* arg, bool addLeadingSpace) {
+    if (!dst || dstChars == 0 || !arg) return;
+    size_t cur = wcsnlen(dst, dstChars);
+    if (addLeadingSpace && cur + 1 < dstChars) {
+        dst[cur++] = L' ';
+        dst[cur] = L'\0';
+    }
+    if (cur + 3 >= dstChars) return;
+    dst[cur++] = L'"';
+    for (size_t i = 0; arg[i] != L'\0' && cur + 2 < dstChars; i++) {
+        dst[cur++] = arg[i];
+    }
+    dst[cur++] = L'"';
+    dst[cur] = L'\0';
+}
+
+static int RunDetachMode(int argc, wchar_t* argv[]) {
+    wchar_t exePath[MAX_PATH] = {};
+    DWORD exeLen = GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    if (exeLen == 0 || exeLen >= MAX_PATH) {
+        return RunCaptureMode(argc, argv);
+    }
+
+    wchar_t cmdLine[4096] = {};
+    AppendQuotedArgW(cmdLine, sizeof(cmdLine) / sizeof(cmdLine[0]), exePath, false);
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--detach") == 0) {
+            continue;
+        }
+        AppendQuotedArgW(cmdLine, sizeof(cmdLine) / sizeof(cmdLine[0]), argv[i], true);
+    }
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+
+    DWORD flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB;
+    BOOL ok = CreateProcessW(exePath, cmdLine, nullptr, nullptr, FALSE, flags, nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        ok = CreateProcessW(exePath, cmdLine, nullptr, nullptr, FALSE,
+                            DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                            nullptr, nullptr, &si, &pi);
+    }
+
+    if (ok) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return 0;
+    }
+
+    return RunCaptureMode(argc, argv);
+}
+
 int wmain(int argc, wchar_t* argv[]) {
     if (argc >= 2 && wcscmp(argv[1], L"--mux") == 0) {
         return RunMuxMode(argc, argv);
+    }
+    for (int i = 1; i < argc; i++) {
+        if (wcscmp(argv[i], L"--detach") == 0) {
+            return RunDetachMode(argc, argv);
+        }
     }
     return RunCaptureMode(argc, argv);
 }
